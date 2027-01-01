@@ -126,6 +126,7 @@ pub struct Grant {
     pub hostname: String,
     pub device_id: String,
     pub root: String,
+    pub fleet: Option<crate::fleet_binding::FleetBinding>,
     pub actions: Vec<String>,
     pub expires_at: Instant,
     /// When the session was approved, in Unix milliseconds. F-051 compares it
@@ -204,6 +205,7 @@ impl Sessions {
             hostname: identity.hostname.clone(),
             device_id: identity.device_id.clone(),
             root: context.root.clone(),
+            fleet: crate::fleet_binding::FleetBinding::from_context(context)?,
             actions: ACTIONS.iter().map(|action| (*action).to_owned()).collect(),
             expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
             issued_at_millis,

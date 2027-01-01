@@ -67,6 +67,9 @@ pub enum AuthError {
     ChannelExists,
     ProjectExists,
     RoleHeld,
+    LeaseRevoked,
+    CoordinatorSuperseded,
+    FleetLockHeld,
     /// The agent name is already used in the channel, including retired names.
     AgentNameTaken,
     /// Another pending invitation already reserves that name.
@@ -272,6 +275,9 @@ impl AuthError {
             Self::ChannelExists => "channel_exists",
             Self::ProjectExists => "project_exists",
             Self::RoleHeld => "role_held",
+            Self::LeaseRevoked => "lease_revoked",
+            Self::CoordinatorSuperseded => "coordinator_superseded",
+            Self::FleetLockHeld => "lock_held",
             Self::AgentNameTaken => "agent_name_taken",
             Self::InviteExists => "invite_exists",
             Self::ChannelNotOpen => "channel_not_open",
@@ -398,6 +404,9 @@ impl AuthError {
             | Self::ChannelFull
             | Self::ProjectExists
             | Self::RoleHeld
+            | Self::LeaseRevoked
+            | Self::CoordinatorSuperseded
+            | Self::FleetLockHeld
             | Self::OperationConflict
             | Self::ReviewPassFull
             | Self::StaleGeneration
@@ -504,6 +513,9 @@ impl AuthError {
                 "Channel and agent names must be lowercase names up to 32 characters, starting with a letter."
             }
             Self::ProjectExists => "A fleet project already uses that name.",
+            Self::LeaseRevoked => "The role lease is no longer valid on this device.",
+            Self::CoordinatorSuperseded => "The coordinator revision or lease has changed.",
+            Self::FleetLockHeld => "An existing project lock still excludes this key.",
             Self::RoleHeld => "The role lease belongs to another device.",
             Self::ChannelExists => "A channel with that name already exists in this organisation.",
             Self::AgentNameTaken => "That agent name is already used in this channel.",

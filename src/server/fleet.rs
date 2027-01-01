@@ -1,5 +1,8 @@
 //! Organisation-scoped fleets and device-owned role leases.
 
+mod mobility;
+pub(crate) use mobility::expire_due;
+
 use crate::names::is_valid_short_name;
 use crate::server::AppState;
 use crate::server::context::AuthContext;
@@ -38,6 +41,10 @@ pub(crate) enum Request {
         project: String,
         member_account: String,
     },
+    Mobility {
+        project: String,
+        operation: mobility::Operation,
+    },
     Register {
         project: String,
         role: String,
@@ -57,6 +64,7 @@ impl Request {
             | Self::View { project }
             | Self::Attach { project, .. }
             | Self::Grant { project, .. }
+            | Self::Mobility { project, .. }
             | Self::Register { project, .. } => project,
         }
     }
@@ -244,18 +252,15 @@ fn mutate(
             if !is_valid_short_name(&role) {
                 return Err(AuthError::InvalidName);
             }
-            if !bounded(&harness, 64)
-                || !bounded(&repo, 256)
-                || !bounded(&worktree_path, 2048)
-                || !bounded(&resume_command, 1024)
-                || branch.as_deref().is_some_and(|name| !bounded(name, 256))
-                || head_sha.as_deref().is_some_and(|sha| {
-                    !matches!(sha.len(), 40 | 64)
-                        || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-            {
-                return Err(AuthError::InvalidPayload);
+            mobility::Workspace {
+                harness: harness.clone(),
+                repo: repo.clone(),
+                worktree_path: worktree_path.clone(),
+                branch: branch.clone(),
+                head_sha: head_sha.clone(),
+                resume_command: resume_command.clone(),
             }
+            .validate()?;
             let (role_exists, count): (bool, i64) = db(transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_roles WHERE project_id = ?1 AND name = ?2),
                         (SELECT count(*) FROM project_roles WHERE project_id = ?1)",
@@ -265,14 +270,7 @@ fn mutate(
             if !role_exists && count >= MAX_ROLES {
                 return Err(AuthError::OrgLimit);
             }
-            let (repo_exists, repo_count): (bool, i64) = db(transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM project_repositories WHERE project_id = ?1 AND name = ?2),
-                        (SELECT count(*) FROM project_repositories WHERE project_id = ?1)",
-                params![id, repo], |row| Ok((row.get(0)?, row.get(1)?)),
-            ))?;
-            if !repo_exists && repo_count >= MAX_REPOSITORIES {
-                return Err(AuthError::OrgLimit);
-            }
+            mobility::repository(&transaction, &id, &repo)?;
             let hostname: String = db(transaction.query_row(
                 "SELECT hostname_label FROM devices WHERE device_id = ?1",
                 [&context.device_id],
@@ -281,10 +279,6 @@ fn mutate(
             db(transaction.execute(
                 "INSERT INTO project_roles VALUES (?1, ?2) ON CONFLICT DO NOTHING",
                 params![id, role],
-            ))?;
-            db(transaction.execute(
-                "INSERT INTO project_repositories VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                params![id, repo],
             ))?;
             let count = db(transaction.execute(
                 "INSERT INTO role_leases
@@ -305,8 +299,11 @@ fn mutate(
             if count == 0 {
                 return Err(AuthError::RoleHeld);
             }
+            mobility::set_mailbox(&transaction, &id, &role)?;
         }
-        Request::View { .. } | Request::Attach { .. } => unreachable!("separate route operation"),
+        Request::View { .. } | Request::Attach { .. } | Request::Mobility { .. } => {
+            unreachable!("separate route operation")
+        }
     }
     let view = fleet(&transaction, context, &project)?;
     db(transaction.commit())?;
@@ -354,8 +351,24 @@ pub(crate) async fn command(
         return AuthError::Internal.into_response();
     };
     let stream = state.stream();
+    let restore = state.restore_epoch;
     let result = match request {
-        Request::View { project } => runtime.read(move |db| fleet(db, &context, &project)).await,
+        Request::View { project } => match runtime
+            .writer
+            .run(move |db, now| mobility::observed_fleet(db, &context, &project, now, restore))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return writer_error_response(error),
+        },
+        Request::Mobility { project, operation } => match runtime
+            .writer
+            .run(move |db, now| mobility::run(db, &context, &project, operation, now, restore))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return writer_error_response(error),
+        },
         Request::Attach { project, agent } => match runtime
             .writer
             .run(move |db, now| {
@@ -382,7 +395,10 @@ pub(crate) async fn command(
         },
     };
     match result {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            value["restore_epoch"] = json!(restore.to_string());
+            Json(value).into_response()
+        }
         Err(error) => error.into_response(),
     }
 }

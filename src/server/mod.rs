@@ -698,6 +698,19 @@ async fn serve_async(
             retention::policy_scheduler(policy_state, policy_database).await;
         });
     }
+    {
+        let coordinator_writer = writer.client();
+        background.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Ok(Err(_)) = coordinator_writer.run(fleet::expire_due).await {
+                    tracing::warn!("fleet coordinator expiry could not be applied");
+                }
+            }
+        });
+    }
     state.set_ready();
     if state.readiness() != Readiness::Ready {
         return Err(ServeError::runtime(

@@ -7232,7 +7232,13 @@ mod tests {
         // Rewind to schema 28 and re-run migrate() to test 029 backfill directly.
         connection
             .execute_batch(
-                "DROP TRIGGER delete_implicit_project_with_channel;
+                "DROP TABLE fleet_lock_reclaims;
+                 DROP TABLE fleet_locks;
+                 DROP TABLE fleet_coordinator_alerts;
+                 DROP TABLE fleet_deputies;
+                 DROP TABLE fleet_coordinators;
+                 DROP TABLE fleet_handovers;
+                 DROP TRIGGER delete_implicit_project_with_channel;
                  DROP TRIGGER channel_project_same_org;
                  DROP TRIGGER project_from_legacy_channel;
                  DROP INDEX channels_by_project;

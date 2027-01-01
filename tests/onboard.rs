@@ -2222,3 +2222,202 @@ fn fleet_projects_isolate_overlapping_roles_and_survive_restarts() {
     assert_eq!(cached["checked_at"], refreshed["checked_at"]);
     assert_eq!(cached["roles"], refreshed["roles"]);
 }
+
+#[test]
+fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() {
+    if !inside_disposable_keyring(
+        "role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working",
+    ) {
+        return;
+    }
+    use std::time::{Duration, Instant};
+
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let old = Computer::new();
+    let replacement = Computer::new();
+    let spoke = Computer::new();
+    for (home, who) in [(&old, "sam"), (&replacement, "sam"), (&spoke, "maya")] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    text(&old.run(&["project", "create", "launch-fleet", "--agent", "operator"]));
+    let member: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&old.run(&["project", "grant", "launch-fleet", &member]));
+    for (home, role) in [(&old, "infra"), (&spoke, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "launch-fleet",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&old.run(&[
+        "coordinator",
+        "configure",
+        "infra",
+        "--project",
+        "launch-fleet",
+        "--deputies",
+        "build",
+    ]));
+
+    let send = |subject: &str| {
+        let content = serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "to": "operator", "kind": "question", "subject": subject, "body": "Synthetic fleet work",
+        });
+        spoke.agent(&["send", "--stdin"], &content.to_string())
+    };
+    let check = |home: &Computer| {
+        serde_json::from_str::<Value>(&text(&home.run(&["role", "check", "--json"]))).unwrap()["data"].clone()
+    };
+    let first = send("First synthetic question");
+    let seen = check(&old);
+    assert_eq!(
+        seen["item"]["message_id"], first["message_id"],
+        "{seen} {first}"
+    );
+    let first_seq = seen["item"]["seq"].as_i64().unwrap().to_string();
+    text(&old.run(&["role", "ack", &first_seq, "--json"]));
+
+    let bin = env!("CARGO_BIN_EXE_postquay");
+    let mut waiter = Command::new(bin)
+        .args(["run", bin, "agent", "wait", "--timeout", "20", "--json"])
+        .current_dir(old.folder.path())
+        .env("POSTQUAY_HOME", old.home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(waiter.try_wait().unwrap().is_none());
+    let op = uuid::Uuid::new_v4().to_string();
+    let command = [
+        "role",
+        "claim",
+        "infra",
+        "--project",
+        "launch-fleet",
+        "--force-handover",
+        "--harness",
+        "codex",
+        "--operation-id",
+        &op,
+        "--expected-epoch",
+        "1",
+        "--json",
+    ];
+    let moved: Value = serde_json::from_str(&text(&replacement.run(&command))).unwrap();
+    assert_eq!(moved["data"]["lease_epoch"], 2);
+    assert_eq!(
+        moved["data"]["acknowledged_seq"]
+            .as_i64()
+            .unwrap()
+            .to_string(),
+        first_seq
+    );
+    let retried: Value = serde_json::from_str(&text(&replacement.run(&command))).unwrap();
+    assert_eq!(retried["data"]["replayed"], true);
+    assert_eq!(retried["data"]["lease_epoch"], 2);
+    let ended = waiter.wait_with_output().unwrap();
+    assert_eq!(ended.status.code(), Some(13), "{ended:?}");
+    assert_eq!(error_code(&ended), "lease_revoked");
+    let second = send("Second synthetic question");
+    let resumed = check(&replacement);
+    assert_eq!(
+        resumed["item"]["message_id"], second["message_id"],
+        "{resumed} {second}"
+    );
+    text(&replacement.run(&[
+        "role",
+        "ack",
+        &resumed["item"]["seq"].as_i64().unwrap().to_string(),
+        "--json",
+    ]));
+    assert_eq!(check(&replacement)["reason"], "idle");
+
+    text(&replacement.run(&["lock", "acquire", "branch/main", "--json"]));
+    server.open_db().execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'infra'",
+        [],
+    ).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let alerts: i64 = server
+            .open_db()
+            .query_row("SELECT count(*) FROM fleet_coordinator_alerts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        if alerts == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing durable coordinator alert"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let scoped = spoke.run(&["run", bin, "role", "check", "--json"]);
+    let alert = serde_json::from_str::<Value>(&text(&scoped)).unwrap()["data"].clone();
+    assert_eq!(alert["reason"], "coordinator_offline", "{alert}");
+    let stale = replacement.run(&["role", "check", "--coordinator-revision", "2", "--json"]);
+    assert_eq!(error_code(&stale), "coordinator_superseded");
+    assert!(send("Spoke can still send")["message_id"].is_string());
+    text(&spoke.run(&["lock", "acquire", "branch/spoke", "--json"]));
+    let locks: Value =
+        serde_json::from_str(&text(&spoke.run(&["lock", "list", "--json"]))).unwrap();
+    assert_eq!(
+        locks["data"]["locks"][0]["status"], "holder_offline",
+        "{locks}"
+    );
+    assert_eq!(
+        error_code(&spoke.run(&["lock", "acquire", "branch/main", "--json"])),
+        "lock_held"
+    );
+    assert_eq!(
+        error_code(&spoke.run(&["coordinator", "claim", "--json"])),
+        "forbidden"
+    );
+    let promoted: Value = serde_json::from_str(&text(&old.run(&[
+        "coordinator",
+        "grant",
+        "build",
+        "--project",
+        "launch-fleet",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(promoted["data"]["role"], "build");
+    assert_eq!(promoted["data"]["coordinator_revision"], 4);
+    let reason = "Replace unreachable holder after the synthetic check";
+    text(&old.run(&[
+        "lock",
+        "reclaim",
+        "branch/main",
+        "--project",
+        "launch-fleet",
+        "--force",
+        "--reason",
+        reason,
+        "--json",
+    ]));
+    let recorded: (String, i64, String, bool) = server.open_db().query_row(
+        "SELECT holder_role, holder_epoch, reason, actor_account_id <> '' FROM fleet_lock_reclaims",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(recorded, ("infra".into(), 2, reason.into(), true));
+    text(&spoke.run(&["lock", "acquire", "branch/main", "--json"]));
+}

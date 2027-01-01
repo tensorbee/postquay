@@ -636,14 +636,19 @@ fn binding_for(folder: &Path) -> Result<Option<FolderBinding>, ExitCode> {
     data(service::folder_binding(&folder.to_string_lossy())).map(|found| read_binding(&found))
 }
 
-pub(super) fn current_fleet() -> Result<Option<(String, String)>, ExitCode> {
+pub(super) fn current_fleet_binding()
+-> Result<Option<(String, crate::fleet_binding::FleetBinding)>, ExitCode> {
     let Some(binding) = binding_for(&current_folder()?)? else {
         return Ok(None);
     };
-    Ok(binding.profile.zip(workspace_setup::fleet_project(
-        &binding.folder,
-        &binding.binding_id,
-    )))
+    let fleet =
+        crate::fleet_binding::read(&binding.folder, &binding.binding_id).map_err(failure)?;
+    Ok(binding.profile.zip(fleet))
+}
+
+pub(super) fn current_fleet() -> Result<Option<(String, String)>, ExitCode> {
+    current_fleet_binding()
+        .map(|selection| selection.map(|(profile, fleet)| (profile, fleet.project)))
 }
 
 fn read_binding(found: &Value) -> Option<FolderBinding> {
@@ -673,7 +678,7 @@ fn is_home(folder: &Path) -> bool {
         })
 }
 
-fn current_folder() -> Result<PathBuf, ExitCode> {
+pub(super) fn current_folder() -> Result<PathBuf, ExitCode> {
     // The service gets the path as text. One that is not text would be sent as
     // another path, which may be another agent's folder.
     std::env::current_dir()
@@ -891,21 +896,21 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         let agent = attached["agent"]
             .as_str()
             .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
-        data(service::fleet(
+        let registered = data(service::fleet(
             profile,
             workspace_setup::fleet_registration(&folder, host, project, role),
         ))?;
-        let bound = data(service::set_folder(
-            &folder.to_string_lossy(),
-            project,
-            agent,
-            Some(profile),
-        ))?;
-        data(service::start_folder_channel(project, Some(profile)))?;
-        let binding = bound["binding_id"]
-            .as_str()
+        let epoch = registered["roles"]
+            .as_array()
+            .and_then(|roles| {
+                roles
+                    .iter()
+                    .find(|row| row["role"].as_str() == Some(role.as_str()))?
+                    .get("lease_epoch")
+            })
             .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
-        workspace_setup::install(&folder, host, binding, Some((project, role))).map_err(failure)?;
+        let lease = json!({"lease_epoch": epoch, "restore_epoch": registered["restore_epoch"]});
+        finish_fleet_binding(&folder, host, profile, project, role, agent, &lease)?;
         println!(
             "Ready to work as role {role} in project {project} with {}.",
             host.name
@@ -1024,7 +1029,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             .project_role
             .as_ref()
             .map(|(project, role)| (project.as_str(), role.as_str()));
-        workspace_setup::install(&folder, host, binding, project_role).map_err(failure)?;
+        workspace_setup::install(&folder, host, binding, project_role, None).map_err(failure)?;
         println!(
             "Installed the {} skill and local MCP configuration.",
             host.name
@@ -1060,6 +1065,29 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         println!("Start your agent with: {launch}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn finish_fleet_binding(
+    folder: &Path,
+    host: workspace_setup::Harness,
+    profile: &str,
+    project: &str,
+    role: &str,
+    agent: &str,
+    lease: &Value,
+) -> Result<(), ExitCode> {
+    let bound = data(service::set_folder(
+        &folder.to_string_lossy(),
+        project,
+        agent,
+        Some(profile),
+    ))?;
+    data(service::start_folder_channel(project, Some(profile)))?;
+    let binding = bound["binding_id"]
+        .as_str()
+        .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+    workspace_setup::install(folder, host, binding, Some((project, role)), Some(lease))
+        .map_err(failure)
 }
 
 /// Another folder the agent works in, unless that folder is gone or was moved.

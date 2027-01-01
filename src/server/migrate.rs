@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -67,6 +67,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (36, include_str!("schema/036_review_purge_inventory.sql")),
     (37, include_str!("../schema_031.sql")),
     (38, include_str!("schema/038_fleets.sql")),
+    (39, include_str!("schema/039_fleet_mobility.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -896,6 +897,30 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 39 {
+        for table in [
+            "fleet_handovers",
+            "fleet_coordinators",
+            "fleet_deputies",
+            "fleet_coordinator_alerts",
+            "fleet_locks",
+            "fleet_lock_reclaims",
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for column in [
+            "acknowledged_seq",
+            "mailbox_agent_id",
+            "visible_from_seq",
+            "observed_alert",
+        ] {
+            if !column_exists(connection, "role_leases", column)? {
+                missing.push(format!("column role_leases.{column}"));
+            }
+        }
+    }
     if version >= 38 {
         for (kind, name) in [
             ("table", "projects"),
@@ -1224,7 +1249,7 @@ mod tests {
              INSERT INTO channels (channel_id, org_id, name, created_at)
              VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'legacy-fleet', 'stamp');"
         ).unwrap();
-        assert_eq!(run(&mut connection).unwrap(), 38);
+        assert_eq!(run(&mut connection).unwrap(), SCHEMA_VERSION);
         let backfill: (bool, String, String) = connection.query_row(
             "SELECT c.channel_id = p.project_id, p.kind, p.name FROM channels c JOIN projects p USING (project_id)",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

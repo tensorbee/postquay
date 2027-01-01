@@ -88,3 +88,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S17 · [F-084 Retire TUI and Python preview with CLI and web parity](as-built/S17/F-084.md) · 2026-12-31
 - S17 · [F-085 One-command server Docker/binary setup and harness onboarding](as-built/S17/F-085.md) · 2026-12-31
 - S17 · [F-086 Multi-repo project fleets and durable role leases](as-built/S17/F-086.md) · 2026-12-31
+- S17 · [F-087 Atomic cross-machine role handover and durable coordinator failover](as-built/S17/F-087.md) · 2027-01-01

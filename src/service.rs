@@ -1225,7 +1225,7 @@ fn daemon_loop(
         // serving. A stop, revoke or expiry answers its documented error.
         let mut wait_index = 0;
         while wait_index < pending_waits.len() {
-            match pending_waits[wait_index].poll(journal, profiles, sessions) {
+            match pending_waits[wait_index].poll(journal, profiles, sessions, workers) {
                 WaitPoll::Done(envelope) => {
                     let entry = pending_waits.remove(wait_index);
                     if let Some(connection) = entry.connection {
@@ -3199,6 +3199,14 @@ pub fn fleet(profile: &str, input: Value) -> Result<Value, ServiceError> {
     request_with("fleet", json!({"profile": profile, "input": input}), false)
 }
 
+pub fn fleet_agent(session: &str, operation: Value) -> Result<Value, ServiceError> {
+    request_with(
+        "fleet_agent",
+        json!({"session": session, "operation": operation}),
+        false,
+    )
+}
+
 /// Bind a folder to one channel only: any other channel it had is let go.
 /// Without a profile this means the channel that exists only here, even when a
 /// server has one with the same name.
@@ -3843,6 +3851,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "roster_remote"
         | "web_link"
         | "fleet"
+        | "fleet_agent"
         | "agent_rename"
         | "agent_assign"
         | "device_set_label"
@@ -4175,6 +4184,7 @@ enum DeferredKind {
         project: String,
         view: bool,
         attach: bool,
+        mobility: bool,
     },
     ShareTask {
         operation_id: String,
@@ -5273,6 +5283,7 @@ struct PendingWait {
     started: Instant,
     deadline: Instant,
     next_check: Instant,
+    fleet_reply: Option<WorkerReply>,
 }
 
 enum WaitPoll {
@@ -5286,6 +5297,7 @@ impl PendingWait {
         journal: &Journal,
         profiles: &ProfileRuntime,
         sessions: &mut Sessions,
+        workers: &mut WorkerRegistry,
     ) -> WaitPoll {
         // The accept loop can wake every `WORKER_POLL`; a wait checks the journal
         // only on its own 250 ms cadence so a long wait does not scan the
@@ -5308,6 +5320,9 @@ impl PendingWait {
                 Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
             };
         self.context = context;
+        if let Some(fleet) = self.grant.fleet.clone() {
+            return self.poll_fleet(journal, profiles, sessions, workers, &fleet, now);
+        }
         let head = match messages::addressed_head(
             journal.connection(),
             &self.context.channel_id,
@@ -5364,6 +5379,89 @@ impl PendingWait {
                     "item": Value::Null,
                 }),
             ));
+        }
+        WaitPoll::Pending
+    }
+    fn poll_fleet(
+        &mut self,
+        journal: &Journal,
+        profiles: &ProfileRuntime,
+        sessions: &mut Sessions,
+        workers: &mut WorkerRegistry,
+        fleet: &crate::fleet_binding::FleetBinding,
+        now: Instant,
+    ) -> WaitPoll {
+        let Some(profile_id) = self.context.profile_id.as_deref() else {
+            return WaitPoll::Done(failure(
+                self.request_id.clone(),
+                ErrorBody::profile_offline(),
+            ));
+        };
+        if let Some(reply) = &self.fleet_reply {
+            let outcome = match reply.try_recv() {
+                Ok(report) if !workers.has_newer(profile_id, reply.sign_in()) => {
+                    Some(report.outcome)
+                }
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return WaitPoll::Done(failure(
+                        self.request_id.clone(),
+                        ErrorBody::reauth_required(),
+                    ));
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(outcome) = outcome {
+                self.fleet_reply = None;
+                match outcome {
+                    WorkerOutcome::Fleet(mut data) => {
+                        if matches!(
+                            data["reason"].as_str(),
+                            Some("new_message" | "coordinator_offline")
+                        ) {
+                            data["waited_seconds"] = json!(self.started.elapsed().as_secs());
+                            return WaitPoll::Done(Envelope::success(
+                                self.request_id.clone(),
+                                context_with_session(&self.context, &self.grant, journal, profiles),
+                                data,
+                            ));
+                        }
+                    }
+                    WorkerOutcome::Failed(cause) => {
+                        if matches!(&cause, WorkerFailure::Remote(code) if code.as_str() == "lease_revoked")
+                        {
+                            let _ = sessions.revoke(&self.session_id);
+                        }
+                        return WaitPoll::Done(failure(
+                            self.request_id.clone(),
+                            remote_failure_body(&cause, RemoteFailureClass::Command),
+                        ));
+                    }
+                    _ => {
+                        return WaitPoll::Done(failure(
+                            self.request_id.clone(),
+                            invalid_remote_response(),
+                        ));
+                    }
+                }
+            }
+        }
+        if now >= self.deadline {
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context_with_session(&self.context, &self.grant, journal, profiles),
+                json!({"reason": "timeout", "item": null, "waited_seconds": self.timeout.as_secs()}),
+            ));
+        }
+        if self.fleet_reply.is_none() {
+            let request = WorkerRequest::Fleet(fleet.request(json!({"kind": "check"})));
+            self.fleet_reply = workers.submit(profile_id, request);
+            if self.fleet_reply.is_none() {
+                return WaitPoll::Done(failure(
+                    self.request_id.clone(),
+                    ErrorBody::profile_offline(),
+                ));
+            }
+            self.next_check = now + Duration::from_secs(1);
         }
         WaitPoll::Pending
     }
@@ -8921,6 +9019,7 @@ fn dispatch_async(
             | "release"
             | "effect_record"
             | "effect_resolve"
+            | "fleet_agent"
             | "agent_coordination"
             | "agent_transition"
             | "agent_coordination_grant"
@@ -11847,6 +11946,7 @@ fn dispatch_async(
                 journal,
                 profiles,
                 sessions,
+                workers,
                 &session_token,
             ));
             (success(domain::request_id(), Value::Null), false)
@@ -14115,6 +14215,15 @@ fn remote_command(
         "agent_assign" => Some(agent_assign_command(
             value, request_id, journal, profiles, workers,
         )),
+        "fleet_agent" => Some(agent_fleet_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
         "fleet" => Some(fleet_command(value, request_id, journal, profiles, workers)),
         "web_link" => Some(web_link_command(
             value, request_id, journal, profiles, workers,
@@ -14345,7 +14454,7 @@ fn dispatch_with(
         DispatchResult::DeferredWait(mut wait) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
             loop {
-                match wait.poll(journal, profiles, sessions) {
+                match wait.poll(journal, profiles, sessions, workers) {
                     WaitPoll::Done(envelope) => break (envelope, false),
                     WaitPoll::Pending if Instant::now() >= deadline => {
                         break (failure(wait.request_id.clone(), service_busy()), false);
@@ -19406,6 +19515,45 @@ fn agent_assign_command(
     }
 }
 
+fn agent_fleet_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let input = (|| -> Result<Value, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "session", "operation"],
+        )?;
+        let (context, grant) = authorize_session(sessions, session_token, journal, "wait")?;
+        let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
+        let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
+        let operation = value
+            .get("operation")
+            .ok_or_else(ErrorBody::invalid_payload)?;
+        if operation.get("fence").is_some()
+            || !matches!(
+                field(operation, "kind")?,
+                "ack" | "check" | "lock_acquire" | "standby"
+            )
+        {
+            return Err(ErrorBody::invalid_payload());
+        }
+        Ok(json!({
+            "version": value["version"], "request_id": request_id, "command": "fleet",
+            "profile": profile, "input": fleet.request(operation.clone()),
+        }))
+    })();
+    match input {
+        Ok(input) => fleet_command(&input, request_id, journal, profiles, workers),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
 fn fleet_command(
     value: &Value,
     request_id: &str,
@@ -19424,7 +19572,10 @@ fn fleet_command(
             return Err(invalid_name());
         }
         let action = field(input, "action")?;
-        if !matches!(action, "view" | "create" | "grant" | "attach" | "register") {
+        if !matches!(
+            action,
+            "view" | "create" | "grant" | "attach" | "register" | "mobility"
+        ) {
             return Err(invalid_request());
         }
         let row = profile_access(journal, profiles, workers, field(value, "profile")?)?;
@@ -19443,6 +19594,7 @@ fn fleet_command(
                 project: project.to_owned(),
                 view: action == "view",
                 attach: action == "attach",
+                mobility: action == "mobility",
             },
         })
     })();
@@ -19460,6 +19612,7 @@ fn settle_fleet(
     project: &str,
     view: bool,
     attach: bool,
+    mobility: bool,
     outcome: WorkerOutcome,
 ) -> Result<Value, ErrorBody> {
     if let WorkerOutcome::Failed(cause) = &outcome
@@ -19477,6 +19630,7 @@ fn settle_fleet(
         .ok_or_else(ErrorBody::reauth_required)?;
     let db = journal.connection();
     match outcome {
+        WorkerOutcome::Fleet(result) if mobility && result.is_object() => Ok(result),
         WorkerOutcome::Joined(membership) if attach && membership.name == project => {
             complete_join(journal, row, &membership)?;
             Ok(json!({"channel": membership.name, "agent": membership.agent_name}))
@@ -21177,6 +21331,7 @@ fn resolve_deferred(
             project,
             view,
             attach,
+            mobility,
         } => {
             if superseded[0] || sync_runtime.pending_logout.contains_key(&row.profile_id) {
                 return failure(request_id, ErrorBody::reauth_required());
@@ -21192,7 +21347,17 @@ fn resolve_deferred(
                 report.last_sync.as_deref(),
                 wake,
             )
-            .and_then(|()| settle_fleet(journal, &row, &project, view, attach, report.outcome));
+            .and_then(|()| {
+                settle_fleet(
+                    journal,
+                    &row,
+                    &project,
+                    view,
+                    attach,
+                    mobility,
+                    report.outcome,
+                )
+            });
             command_result(request_id, result)
         }
         DeferredKind::WebLink => {
@@ -28633,6 +28798,7 @@ fn wait_command(
     journal: &Journal,
     profiles: &ProfileRuntime,
     sessions: &mut Sessions,
+    workers: &mut WorkerRegistry,
     session_token: &str,
 ) -> DispatchResult {
     let result = (|| -> Result<(bindings::Context, Grant, i64, u64), ErrorBody> {
@@ -28689,9 +28855,10 @@ fn wait_command(
         started,
         deadline: started + Duration::from_secs(timeout_seconds),
         next_check: started,
+        fleet_reply: None,
     };
     // An item already above `after_seq` answers without deferring.
-    match pending.poll(journal, profiles, sessions) {
+    match pending.poll(journal, profiles, sessions, workers) {
         WaitPoll::Done(envelope) => DispatchResult::Reply(envelope, false),
         WaitPoll::Pending => DispatchResult::DeferredWait(Box::new(pending)),
     }
@@ -29048,6 +29215,7 @@ mod tests {
             hostname: "host-synthetic".into(),
             device_id: "00000000-0000-4000-8000-0000000000d1".into(),
             root: "/synthetic/workspace".into(),
+            fleet: None,
             actions: vec!["attachment".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
             issued_at_millis: 0,
@@ -40518,6 +40686,7 @@ mod tests {
             hostname: "host-synthetic".into(),
             device_id: "00000000-0000-4000-8000-0000000000d1".into(),
             root: "/synthetic/workspace".into(),
+            fleet: None,
             actions: vec!["attachment".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
             issued_at_millis: 0,
@@ -50751,6 +50920,7 @@ mod tests {
                 hostname: "host".to_owned(),
                 device_id: Uuid::new_v4().to_string(),
                 root: ws.to_string_lossy().to_string(),
+                fleet: None,
                 actions: vec!["context".into(), "inbox".into(), "wait".into()],
                 expires_at: Instant::now() + Duration::from_secs(60),
                 issued_at_millis: 0,

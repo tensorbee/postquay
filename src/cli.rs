@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod antigravity_acp;
 mod console;
 mod fleet;
+mod fleet_mobility;
 mod onboard;
 mod operator_coordination;
 mod operator_memory;
@@ -431,6 +432,7 @@ enum Route {
     Here(onboard::HereOptions),
     Web(onboard::WebOptions),
     Fleet(fleet::Options),
+    FleetMobility(fleet_mobility::Options),
     Run {
         program: String,
         args: Vec<String>,
@@ -755,6 +757,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Here(options) => onboard::here(options),
         Route::Web(options) => onboard::web(options),
         Route::Fleet(options) => fleet::run(options),
+        Route::FleetMobility(options) => fleet_mobility::run(options),
         Route::Run { program, args } => onboard::run_agent(program, args),
         Route::Server(options) => server_admin::server(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
@@ -928,6 +931,8 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "job"
                         | "history"
                         | "coordination"
+                        | "fleet"
+                        | "project"
                         | "skills"
                         | "wake"
                         | "legacy"
@@ -986,6 +991,9 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
+        [first, rest @ ..] if matches!(first.as_str(), "role" | "coordinator" | "lock") => {
+            fleet_mobility::route(first, rest)
+        }
         [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
         [first, rest @ ..] if first == "project" => fleet::route(rest, true),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
@@ -5520,7 +5528,17 @@ fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64
     let Some(session) = session else {
         return failure(no_session());
     };
-    service_result(service::wait(session, timeout_seconds, after_seq))
+    match service::wait(session, timeout_seconds, after_seq) {
+        Ok(value) => {
+            let status = print_service_value(&value);
+            match value["data"]["reason"].as_str() {
+                Some("new_message") => ExitCode::from(10),
+                Some("coordinator_offline") => ExitCode::from(12),
+                _ => status,
+            }
+        }
+        Err(error) => service_failure(error),
+    }
 }
 
 fn agent_thread(session: Option<&str>, thread_id: &str, cursor: Option<&str>) -> ExitCode {
@@ -6094,9 +6112,6 @@ Start here:
   postquay run PROGRAM [ARGS]   Start an agent in this folder, for example
                                 postquay run claude.
   postquay web [--profile NAME] [--print]
-  postquay project create NAME --agent NAME [--profile NAME] [--json]
-  postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
-  postquay fleet [--project NAME] [--profile NAME] [--json]
                                 Open your team's web page in the browser; --print
                                 shows the link instead.
 
@@ -6125,6 +6140,23 @@ Run a server for your team:
                                 has no --organisation: the approval knows it.
 
 All commands:
+
+Project fleets:
+  postquay project create NAME --agent NAME [--profile NAME] [--json]
+  postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
+  postquay fleet [--project NAME] [--profile NAME] [--json]
+  postquay role claim ROLE --project NAME [--force-handover] [--harness NAME]
+                         [--resume-command COMMAND] [--operation-id ID] [--json]
+  postquay role ack SEQ [--json]
+  postquay role check [--coordinator-revision N] [--json]
+  postquay coordinator configure ROLE --project NAME [--deputies ROLES]
+                                    [--heartbeat-seconds N] [--standby] [--grace-seconds N]
+  postquay coordinator grant ROLE --project NAME [--expected-revision N]
+  postquay coordinator claim [--expected-revision N]
+  postquay lock acquire KEY [--json]
+  postquay lock list [--project NAME] [--json]
+  postquay lock reclaim KEY --project NAME --force --reason REASON
+
   postquay connect LINK [--profile NAME] [--yes] [--json]
   postquay connect --key-stdin --origin URL [--profile NAME] [--yes] [--json]
                                 Connect with an invite link, or with a script
@@ -8407,6 +8439,9 @@ mod tests {
             "server -h",
             "channel leave --help",
             "self update --help",
+            "role claim --help",
+            "coordinator grant --help",
+            "lock reclaim --help",
         ] {
             let Route::CommandHelp(command) = ask(line) else {
                 panic!("{line} has no help");

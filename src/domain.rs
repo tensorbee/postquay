@@ -123,6 +123,21 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
         "The role lease belongs to another device.",
     ),
     (
+        "lease_revoked",
+        false,
+        "The role lease is no longer valid on this device.",
+    ),
+    (
+        "coordinator_superseded",
+        false,
+        "The coordinator revision or lease has changed.",
+    ),
+    (
+        "lock_held",
+        false,
+        "An existing project lock still excludes this key.",
+    ),
+    (
         "invalid_token",
         false,
         "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
@@ -1642,7 +1657,10 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "send_held"
         | "upload_offset_mismatch"
         | "server_regression" => 6,
+        "lease_revoked" => 13,
         "role_held"
+        | "coordinator_superseded"
+        | "lock_held"
         | "project_exists"
         | "claim_held"
         | "lease_superseded"

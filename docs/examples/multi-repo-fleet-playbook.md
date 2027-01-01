@@ -97,6 +97,11 @@ cd /work/acme-val      && postquay here --project clinical-imaging --role valida
 
 Inside a bound checkout, `postquay fleet --json` selects the current project and profile. From another directory, use `postquay fleet --project clinical-imaging` and add `--profile` when connected to multiple servers. The server records each role's device, harness, repository, branch and local launch command. The workstation reports the last successful view with `stale: true` and its `checked_at` timestamp during a transport outage. A second device needs a handover before it can take a held role.
 
+After registering the lead and deputy roles, a project operator can set up coordination with `postquay coordinator configure infra --project clinical-imaging --deputies int`. The default heartbeat deadline is 120 seconds. Add `--standby --grace-seconds SECONDS` to allow the first eligible deputy to claim after an outage. Operators can use `postquay coordinator grant int --project clinical-imaging` to promote the deputy.
+
+A fresh checkout can take an already-held role with `postquay role claim infra --project clinical-imaging --force-handover --harness codex`. The server advances its lease epoch and keeps the unread cursor. When scripting retries, pass the same `--operation-id` and `--expected-epoch` from the original attempt. A bound role can advance its cursor with `postquay role ack SEQ` and acquire a key with `postquay lock acquire branch/main`. A project operator can reclaim an offline holder's lock with `postquay lock reclaim branch/main --project clinical-imaging --force --reason "Approved recovery"`.
+
+
 ---
 
 ## 4. Agent Instructions (Copy-Paste Role Prompts)

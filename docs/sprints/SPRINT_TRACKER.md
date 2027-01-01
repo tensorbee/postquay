@@ -90,3 +90,4 @@ Generated from done stories and completion records.
 | F-084 | Retire TUI and Python preview with CLI and web parity | S17 | M | not measured | 2026-12-31 |
 | F-085 | One-command server Docker/binary setup and harness onboarding | S17 | M | not measured | 2026-12-31 |
 | F-086 | Multi-repo project fleets and durable role leases | S17 | L | not measured | 2026-12-31 |
+| F-087 | Atomic cross-machine role handover and durable coordinator failover | S17 | L | not measured | 2027-01-01 |

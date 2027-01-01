@@ -29,6 +29,7 @@ mod contract;
 mod doctor;
 mod domain;
 mod file_io;
+mod fleet_binding;
 mod ipc;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod journal;

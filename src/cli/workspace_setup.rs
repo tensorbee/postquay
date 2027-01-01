@@ -112,6 +112,7 @@ pub(super) fn install(
     host: Harness,
     binding_id: &str,
     project_role: Option<(&str, &str)>,
+    lease: Option<&Value>,
 ) -> Result<(), ErrorBody> {
     let state_dir = skills::ensure_state_dir(root)?;
     {
@@ -158,6 +159,19 @@ pub(super) fn install(
         fields.remove("action");
         fields.insert("binding_id".into(), json!(binding_id));
         fields.insert("version".into(), json!(1));
+        if let Some(lease) = lease {
+            let epoch = lease["lease_epoch"]
+                .as_i64()
+                .filter(|epoch| *epoch >= 1)
+                .ok_or_else(invalid_config)?;
+            let restore = lease["restore_epoch"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .ok_or_else(invalid_config)?;
+            fields.insert("version".into(), json!(2));
+            fields.insert("lease_epoch".into(), json!(epoch));
+            fields.insert("restore_epoch".into(), json!(restore));
+        }
         let text = serde_json::to_vec_pretty(&data).map_err(|_| invalid_config())?;
         if skills::read_target(&path)?.as_deref() != Some(text.as_slice()) {
             skills::atomic_write(&path, &text)?;
@@ -191,18 +205,6 @@ pub(super) fn fleet_registration(root: &Path, host: Harness, project: &str, role
         "head_sha": git(root, &["rev-parse", "--verify", "HEAD"]),
         "resume_command": host.launch(),
     })
-}
-
-pub(super) fn fleet_project(root: &Path, binding_id: &str) -> Option<String> {
-    let file = root.join(".postquay").join("fleet-binding.json");
-    ipc::refuse_reparse(&file, "project role binding").ok()?;
-    if std::fs::symlink_metadata(&file).ok()?.len() > MAX_CONFIG_BYTES {
-        return None;
-    }
-    let payload: Value = serde_json::from_slice(&skills::read_target(&file).ok()??).ok()?;
-    let name = payload["project"].as_str()?;
-    (payload["binding_id"] == binding_id && crate::names::is_valid_short_name(name))
-        .then(|| name.to_owned())
 }
 
 pub(super) fn mcp_executable() -> std::io::Result<PathBuf> {
