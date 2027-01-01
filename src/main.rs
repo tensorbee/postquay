@@ -58,6 +58,7 @@ mod snapshot;
 mod spool;
 mod supervisor;
 mod sync;
+mod sync_paths;
 mod sync_quarantine;
 mod task_capture;
 mod task_checkout;

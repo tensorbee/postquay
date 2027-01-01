@@ -2331,6 +2331,16 @@ fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() 
         "--json",
     ];
     let moved: Value = serde_json::from_str(&text(&replacement.run(&command))).unwrap();
+    let history: Value = serde_json::from_str(&text(&replacement.run(&[
+        "search",
+        "lease handover",
+        "--project",
+        "launch-fleet",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(history["data"]["hits"][0]["kind"], "lease");
+    assert_eq!(history["data"]["hits"][0]["id"], "infra/2");
     assert_eq!(moved["data"]["lease_epoch"], 2);
     assert_eq!(
         moved["data"]["acknowledged_seq"]
@@ -2864,6 +2874,21 @@ fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
         1
     );
 
+    let found: Value = serde_json::from_str(&text(&home.run(&[
+        "search",
+        "blue plan",
+        "--project",
+        "fixture-decisions",
+        "--json",
+    ])))
+    .unwrap();
+    let hit = &found["data"]["hits"][0];
+    assert_eq!(hit["kind"], "decision");
+    assert_eq!(hit["id"], pinned["decision_id"]);
+    assert_eq!(hit["thread_id"], thread);
+    let markdown = text(&home.run(&["thread", thread, "--export", "md"]));
+    assert!(markdown.starts_with("# Thread "));
+    assert!(markdown.contains("Use the disposable checklist."));
     let blocked = home.run_in(
         home.folder.path(),
         &[
@@ -3206,6 +3231,19 @@ fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
         after,
         lead.memory_tool("postquay_brief", serde_json::json!({}))
     );
+    let notes: Value = serde_json::from_str(&text(&lead.run(&[
+        "search",
+        "current synthetic handoff",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(notes["data"]["hits"][0]["kind"], "handoff");
+    assert!(
+        notes["data"]["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Current synthetic handoff")
+    );
     let peer_context = peer.agent(&["brief", "--format", "json"], "");
     assert!(peer_context["latest_handoff"].is_null());
     assert!(peer_context["blocking"].as_array().unwrap().is_empty());
@@ -3369,31 +3407,26 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
         "finished"
     );
 
-    for (tool, command, args) in [
-        (
-            "postquay_sync_check",
-            vec!["sync-check"],
-            json!({
-                "repo":"fixture","branch":"main","paths":["src/fixture.rs"],
-            }),
-        ),
-        (
-            "postquay_approval_request",
-            vec!["approval", "request"],
-            json!({
-                "operation_id":id(),"action_class":"deploy","target":"synthetic",
-                "scope":"fixture","digest":"a".repeat(64),
-            }),
-        ),
-    ] {
-        let (failed, mcp) = lead.mcp_tool(tool, args.clone());
-        assert!(failed, "{mcp}");
-        let mut cli = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
-        cli.extend(command);
-        cli.extend(["--stdin", "--json"]);
-        let output = lead.run_in(lead.folder.path(), &cli, &args.to_string());
-        assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
-    }
+    let approval = json!({
+        "operation_id":id(),"action_class":"deploy","target":"synthetic",
+        "scope":"fixture","digest":"a".repeat(64),
+    });
+    let (failed, mcp) = lead.mcp_tool("postquay_approval_request", approval.clone());
+    assert!(failed, "{mcp}");
+    let output = lead.run_in(
+        lead.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "approval",
+            "request",
+            "--stdin",
+            "--json",
+        ],
+        &approval.to_string(),
+    );
+    assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
     let synthetic = format!("AKIA{}", "T".repeat(16));
     let (failed, error) = lead.mcp_tool(
         "postquay_send",
@@ -3469,4 +3502,386 @@ fn assert_mcp_revocation(home: &Computer) {
         );
     }
     child.wait().unwrap();
+}
+
+#[test]
+fn project_allocation_races_are_disjoint_and_replay_safely() {
+    if !inside_disposable_keyring("project_allocation_races_are_disjoint_and_replay_safely") {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let lead = Computer::new();
+    let build = Computer::new();
+    for (home, account) in [(&lead, "sam"), (&build, "maya")] {
+        text(&home.run(&["connect", &invite_link(&origin, account), "--yes"]));
+    }
+    text(&lead.run(&["project", "create", "allocations", "--agent", "lead"]));
+    let member: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&lead.run(&["project", "grant", "allocations", &member]));
+    for (home, role) in [(&lead, "lead"), (&build, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "allocations",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+
+    let key = "migrations:root:V0034";
+    let lock = |home: &Computer| -> Value {
+        let output = home.run(&["lock", "acquire", key, "--json"]);
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| lock(&lead));
+        let right = lock(&build);
+        (left.join().unwrap(), right)
+    });
+    let (holder, guest, role, winner, conflict) = if left["ok"] == true {
+        (&lead, &build, "lead", left, right)
+    } else {
+        (&build, &lead, "build", right, left)
+    };
+    assert_eq!(winner["data"]["holder_role"], role, "{winner}");
+    assert_eq!(conflict["error"]["code"], "lock_held", "{conflict}");
+    assert_eq!(conflict["error"]["details"]["holder_role"], role);
+    assert_eq!(conflict["error"]["details"]["status"], "held");
+    let release = uuid::Uuid::new_v4().to_string();
+    let released = holder.agent(&["lock", "release", key, "--operation-id", &release], "");
+    assert_eq!(released["released"], true);
+    assert_eq!(lock(guest)["ok"], true);
+    assert_eq!(
+        holder.memory_tool(
+            "postquay_lock",
+            serde_json::json!({
+                "action":"release", "key":key, "operation_id":release,
+            })
+        ),
+        released
+    );
+    assert_eq!(lock(holder)["error"]["code"], "lock_held");
+    let audit: (String, i64, bool) = server
+        .open_db()
+        .query_row(
+            "SELECT holder_role, holder_epoch, actor_account_id <> '' FROM fleet_lock_releases",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(audit, (role.into(), 1, true));
+
+    let pool = "story-keys:F-Z";
+    let create = [
+        "sequence",
+        "create",
+        pool,
+        "--project",
+        "allocations",
+        "--start",
+        "25",
+        "--prefix",
+        "F-Z",
+        "--json",
+    ];
+    assert_eq!(error_code(&build.run(&create)), "forbidden");
+    text(&lead.run(&create));
+    let operations = [
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    ];
+    let take = |home: &Computer, operation: &str| {
+        home.agent(
+            &[
+                "sequence",
+                "take",
+                pool,
+                "--operation-id",
+                operation,
+                "--count",
+                "2",
+            ],
+            "",
+        )
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| take(&lead, &operations[0]));
+        let second = take(&build, &operations[1]);
+        (first.join().unwrap(), second)
+    });
+    let mut values = [
+        (
+            first["first"].as_i64().unwrap(),
+            first["last"].as_i64().unwrap(),
+        ),
+        (
+            second["first"].as_i64().unwrap(),
+            second["last"].as_i64().unwrap(),
+        ),
+    ];
+    values.sort();
+    assert_eq!(values, [(25, 26), (27, 28)]);
+    let labels = if first["first"] == 25 {
+        &first["labels"]
+    } else {
+        &second["labels"]
+    };
+    assert_eq!(labels, &serde_json::json!(["F-Z025", "F-Z026"]));
+    let server = server.restart();
+    assert_eq!(take(&lead, &operations[0]), first);
+    assert_eq!(take(&build, &operations[1]), second);
+    let mismatch = build.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "sequence",
+        "take",
+        pool,
+        "--operation-id",
+        &operations[1],
+        "--count",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(error_code(&mismatch), "operation_conflict");
+    text(&lead.run(&create));
+    assert_eq!(take(&lead, &uuid::Uuid::new_v4().to_string())["first"], 29);
+
+    text(&lead.run(&["project", "create", "isolated", "--agent", "lead"]));
+    text(&lead.run(&[
+        "sequence",
+        "create",
+        pool,
+        "--project",
+        "isolated",
+        "--start",
+        "1",
+        "--json",
+    ]));
+    let next: i64 = server
+        .open_db()
+        .query_row(
+            "SELECT last_value FROM fleet_sequence_pools s JOIN projects p USING(project_id)
+         WHERE p.name = 'isolated' AND s.name = ?1",
+            [pool],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(next, 0);
+}
+
+#[test]
+fn sync_check_reports_exact_overlaps_and_clears_inactive_edits() {
+    if !inside_disposable_keyring("sync_check_reports_exact_overlaps_and_clears_inactive_edits") {
+        return;
+    }
+    use serde_json::json;
+
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let lead = Computer::new();
+    let build = Computer::new();
+    let docs = Computer::new();
+    for (home, account) in [(&lead, "sam"), (&build, "maya"), (&docs, "lee")] {
+        text(&home.run(&["connect", &invite_link(&origin, account), "--yes"]));
+    }
+    text(&lead.run(&["project", "create", "sync-fixture", "--agent", "lead"]));
+    for account in ["maya", "lee"] {
+        let member: String = server
+            .open_db()
+            .query_row(
+                "SELECT account_id FROM accounts WHERE subject = ?1",
+                [account],
+                |row| row.get(0),
+            )
+            .unwrap();
+        text(&lead.run(&["project", "grant", "sync-fixture", &member]));
+    }
+    for (home, role, repo) in [
+        (&lead, "lead", "acme-app"),
+        (&build, "build", "acme-app"),
+        (&docs, "docs", "acme-infra"),
+    ] {
+        let git = home.home.path().join(repo);
+        assert!(
+            Command::new("git")
+                .args([
+                    "init",
+                    "--initial-branch",
+                    "main",
+                    "--quiet",
+                    "--separate-git-dir"
+                ])
+                .arg(&git)
+                .current_dir(home.folder.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(git.join("info/exclude"), "*\n!src/\n!src/shared.rs\n").unwrap();
+        text(&home.run(&[
+            "here",
+            "--project",
+            "sync-fixture",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+
+    let sync_lead = || {
+        lead.agent(
+            &[
+                "sync-check",
+                "--repo",
+                "acme-app",
+                "--branch",
+                "main",
+                "--paths",
+                "src/shared.rs",
+                "src/lead.rs",
+            ],
+            "",
+        )
+    };
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+    let build_paths = json!({"repo":"acme-app", "branch":"feature", "paths":["src/shared.rs", "src/build.rs", "src/shared.rs"]});
+    let overlap = build.memory_tool("postquay_sync_check", build_paths.clone());
+    assert_eq!(overlap["registered"], 2);
+    assert_eq!(
+        overlap["overlaps"],
+        json!([{"path":"src/shared.rs","roles":["lead"]}])
+    );
+    assert_eq!(overlap["peers"], json!({"lead":"main"}));
+    assert_eq!(
+        build.agent(&["sync-check", "--stdin"], &build_paths.to_string()),
+        overlap
+    );
+    assert_eq!(
+        docs.agent(
+            &[
+                "sync-check",
+                "--repo",
+                "acme-infra",
+                "--branch",
+                "main",
+                "--paths",
+                "src/shared.rs"
+            ],
+            ""
+        )["overlaps"],
+        json!([])
+    );
+    assert_eq!(
+        sync_lead()["overlaps"],
+        json!([{"path":"src/shared.rs","roles":["build"]}])
+    );
+
+    let (failed, wrong_repo) = docs.mcp_tool("postquay_sync_check", build_paths.clone());
+    assert!(failed);
+    assert_eq!(wrong_repo["code"], "invalid_payload");
+    for path in [
+        "../outside",
+        "/absolute",
+        "src//file",
+        "C:/outside",
+        "src\\file",
+    ] {
+        let (failed, error) = build.mcp_tool(
+            "postquay_sync_check",
+            json!({"repo":"acme-app","branch":"feature","paths":[path]}),
+        );
+        assert!(failed, "{path}");
+        assert_eq!(error["code"], "invalid_payload");
+    }
+    let synthetic = format!("AKIA{}", "V".repeat(16));
+    let (failed, error) = build.mcp_tool(
+        "postquay_sync_check",
+        json!({"repo":"acme-app","branch":"feature","paths":[format!("src/{synthetic}.rs")]}),
+    );
+    assert!(failed);
+    assert_eq!(error["code"], "content_policy_rejected");
+    assert!(!error.to_string().contains(&synthetic));
+
+    assert!(
+        Command::new("git")
+            .args(["symbolic-ref", "HEAD", "refs/heads/next"])
+            .current_dir(build.folder.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    text(&build.run(&[
+        "here",
+        "--project",
+        "sync-fixture",
+        "--role",
+        "build",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+
+    let cleared = build.agent(
+        &[
+            "sync-check",
+            "--repo",
+            "acme-app",
+            "--branch",
+            "next",
+            "--clear",
+        ],
+        "",
+    );
+    assert_eq!(cleared["registered"], 0);
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+
+    fs::create_dir_all(build.folder.path().join("src")).unwrap();
+    fs::write(build.folder.path().join("src/shared.rs"), "synthetic\n").unwrap();
+    let local = build.agent(&["sync-check", "--from-git"], "");
+    assert_eq!(local["branch"], "next");
+    assert_eq!(local["registered"], 1);
+    assert_eq!(local["overlaps"], overlap["overlaps"]);
+    build.agent(&["job", "start", "--label", "fixture"], "");
+    build.agent(&["job", "finish", "--label", "fixture"], "");
+    assert_eq!(sync_lead()["overlaps"], json!([]));
+
+    build.agent(&["sync-check", "--from-git"], "");
+    let replacement = Computer::new();
+    text(&replacement.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&replacement.run(&[
+        "role",
+        "claim",
+        "build",
+        "--project",
+        "sync-fixture",
+        "--force-handover",
+        "--harness",
+        "codex",
+    ]));
+    let (failed, error) = build.mcp_tool("postquay_sync_check", build_paths);
+    assert!(failed);
+    assert_eq!(error["code"], "lease_revoked");
+    assert_eq!(sync_lead()["overlaps"], json!([]));
 }

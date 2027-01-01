@@ -71,7 +71,13 @@ pub enum AuthError {
     RoleHeld,
     LeaseRevoked,
     CoordinatorSuperseded,
-    FleetLockHeld,
+    FleetLockHeld {
+        holder_role: String,
+        lease_epoch: i64,
+        offline: bool,
+    },
+    SequenceExhausted,
+    ResponseTooLarge,
     /// The agent name is already used in the channel, including retired names.
     AgentNameTaken,
     /// Another pending invitation already reserves that name.
@@ -281,7 +287,9 @@ impl AuthError {
             Self::RoleHeld => "role_held",
             Self::LeaseRevoked => "lease_revoked",
             Self::CoordinatorSuperseded => "coordinator_superseded",
-            Self::FleetLockHeld => "lock_held",
+            Self::FleetLockHeld { .. } => "lock_held",
+            Self::SequenceExhausted => "sequence_exhausted",
+            Self::ResponseTooLarge => "response_too_large",
             Self::AgentNameTaken => "agent_name_taken",
             Self::InviteExists => "invite_exists",
             Self::ChannelNotOpen => "channel_not_open",
@@ -365,6 +373,7 @@ impl AuthError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::ContentPolicyRejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::ResponseTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::InvalidContentPolicy => StatusCode::BAD_REQUEST,
             Self::InvalidRequest
             | Self::InvalidPayload
@@ -412,7 +421,8 @@ impl AuthError {
             | Self::RoleHeld
             | Self::LeaseRevoked
             | Self::CoordinatorSuperseded
-            | Self::FleetLockHeld
+            | Self::FleetLockHeld { .. }
+            | Self::SequenceExhausted
             | Self::OperationConflict
             | Self::ReviewPassFull
             | Self::StaleGeneration
@@ -525,7 +535,9 @@ impl AuthError {
             Self::ProjectExists => "A fleet project already uses that name.",
             Self::LeaseRevoked => "The role lease is no longer valid on this device.",
             Self::CoordinatorSuperseded => "The coordinator revision or lease has changed.",
-            Self::FleetLockHeld => "An existing project lock still excludes this key.",
+            Self::FleetLockHeld { .. } => "An existing project lock still excludes this key.",
+            Self::SequenceExhausted => "The requested range exceeds the sequence pool limit.",
+            Self::ResponseTooLarge => "The result exceeds the local response limit.",
             Self::RoleHeld => "The role lease belongs to another device.",
             Self::ChannelExists => "A channel with that name already exists in this organisation.",
             Self::AgentNameTaken => "That agent name is already used in this channel.",
@@ -698,6 +710,17 @@ impl IntoResponse for AuthError {
             }
         });
         match &self {
+            Self::FleetLockHeld {
+                holder_role,
+                lease_epoch,
+                offline,
+            } => {
+                body["error"]["details"] = json!({
+                    "holder_role": holder_role,
+                    "lease_epoch": lease_epoch,
+                    "status": if *offline { "holder_offline" } else { "held" },
+                });
+            }
             Self::ContentPolicyRejected(violation) => {
                 body["error"]["details"] = violation.details();
             }

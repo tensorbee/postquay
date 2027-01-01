@@ -1943,6 +1943,16 @@ fn a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log() {
     ];
     let scoped_counts = |database: &Path, seeded: bool| {
         let db = support::server::open_db(database);
+        let indexed: i64 = db
+            .query_row(
+                "SELECT count(*) FROM fleet_audit_text
+             JOIN fleet_audit_catalog d ON d.doc_id = fleet_audit_text.rowid
+             WHERE fleet_audit_text MATCH 'synthetic' AND d.channel_id = ?1",
+                [&channel_id],
+                |row| row.get(0),
+            )
+            .expect("search index rows");
+        assert_eq!(indexed, i64::from(seeded));
         for (table, before_purge) in content_tables {
             let count: i64 = db
                 .query_row(

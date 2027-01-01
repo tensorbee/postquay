@@ -734,3 +734,159 @@ fn legal_hold_blocks_the_preview_without_writing() {
     assert_eq!(previews, 0);
     let _ = server.stop_gracefully();
 }
+
+#[test]
+fn fleet_audit_search_and_export_respect_tenant_and_message_visibility() {
+    let server = start(false);
+    let admin = access(&exchange(&server, "subject-a", "admin-host", ORG));
+    let other = access(&exchange(&server, "subject-e", "other-host", ORG_TWO));
+    let (status, channel) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name":"late-join","agent":"lead","history_policy":"from_join"}),
+        Some(&admin),
+    );
+    assert_eq!(status, 201, "{channel}");
+    let private = create_channel(&server, &admin, "private", "owner");
+    let foreign = create_channel(&server, &other, "foreign", "owner");
+    let send = |channel: &Value, token: &str, body: &str, parent: Option<&str>| -> String {
+        let channel_id = channel["channel_id"].as_str().unwrap();
+        let session = create_session(
+            &server,
+            token,
+            channel_id,
+            channel["agent_id"].as_str().unwrap(),
+        );
+        let id = Uuid::new_v4().to_string();
+        let mut input = json!({
+            "message_id": id, "operation_id": Uuid::new_v4().to_string(), "generation": 1,
+            "session_id": session, "kind":"status", "body":body,
+        });
+        if let Some(parent) = parent {
+            input["reply_to"] = json!(parent);
+        }
+        let (status, published) = publish(&server, token, channel_id, &input);
+        assert_eq!(status, 201, "{published}");
+        id
+    };
+    let root = send(&channel, &admin, "isolationshared restrictedroot", None);
+    let channel_id = channel["channel_id"].as_str().unwrap();
+    let (late, _, _) = join(
+        &server,
+        &admin,
+        channel_id,
+        "subject-b",
+        "helper",
+        "late-host",
+    );
+    let reply = send(
+        &channel,
+        &admin,
+        "isolationshared visiblereply <b>fixture</b>",
+        Some(&root),
+    );
+    let hidden = send(&private, &admin, "isolationshared localprivate", None);
+    let outside = send(&foreign, &other, "isolationshared outsideorg", None);
+    let audit = |token: &str, input: Value| {
+        post(
+            server.address,
+            "/v1/projects/fleet",
+            &json!({"action":"audit","input":input}),
+            Some(token),
+        )
+    };
+    let search = |token: &str| {
+        let (status, result) = audit(token, json!({"kind":"search","query":"isolationshared"}));
+        assert_eq!(status, 200, "{result}");
+        result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        search(&admin),
+        [root.clone(), reply.clone(), hidden.clone()].into()
+    );
+    assert_eq!(search(&late), [reply].into());
+    assert_eq!(search(&other), [outside].into());
+    for (token, channel, role) in [
+        (&admin, &private, "reviewer-a"),
+        (&other, &foreign, "reviewer-e"),
+    ] {
+        let channel_id = channel["channel_id"].as_str().unwrap();
+        let session = create_session(
+            &server,
+            token,
+            channel_id,
+            channel["agent_id"].as_str().unwrap(),
+        );
+        let (status, decision) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/decisions"),
+            &json!({"session_id":session,"scope":"channel","input":{
+                "action":"pin","operation_id":Uuid::new_v4().to_string(),
+                "decision":format!("auditdecision for {role}"),
+            }}),
+            Some(token),
+        );
+        assert_eq!(status, 200, "{decision}");
+        let (status, found) = audit(token, json!({"kind":"search","query":"auditdecision"}));
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(found["hits"][0]["id"], decision["decision_id"]);
+
+        let fleet = |body: Value| post(server.address, "/v1/projects/fleet", &body, Some(token));
+        let (status, created) =
+            fleet(json!({"action":"create","project":"audit-fleet","agent":"lead"}));
+        assert_eq!(status, 200, "{created}");
+        let workspace = json!({
+            "harness":"codex","repo":"audit-repo","worktree_path":"/fixture",
+            "branch":"main","resume_command":"postquay run codex",
+        });
+        let mut register = workspace.clone();
+        register["action"] = json!("register");
+        register["project"] = json!("audit-fleet");
+        register["role"] = json!(role);
+        let (status, registered) = fleet(register);
+        assert_eq!(status, 200, "{registered}");
+        let (status, moved) = fleet(
+            json!({"action":"mobility","project":"audit-fleet","operation":{
+                "kind":"handover","role":role,"expected_epoch":1,
+                "operation_id":Uuid::new_v4().to_string(),"restore_epoch":registered["restore_epoch"],
+                "workspace":workspace,
+            }}),
+        );
+        assert_eq!(status, 200, "{moved}");
+        assert_eq!(moved["lease_epoch"], 2);
+    }
+    let (status, hidden_decision) = audit(&late, json!({"kind":"search","query":"auditdecision"}));
+    assert_eq!(status, 200, "{hidden_decision}");
+    assert_eq!(hidden_decision["hits"], json!([]));
+    for (token, role) in [(&admin, "reviewer-a"), (&other, "reviewer-e")] {
+        let (status, found) = audit(
+            token,
+            json!({
+                "kind":"search","query":"lease reviewer","project":"audit-fleet",
+            }),
+        );
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(found["hits"][0]["id"], format!("{role}/2"));
+    }
+    let (status, exported) = audit(&late, json!({"kind":"export","thread_id":root}));
+    assert_eq!(status, 200, "{exported}");
+    let markdown = exported["markdown"].as_str().unwrap();
+    assert!(markdown.contains("Parent message unavailable."));
+    assert!(markdown.contains("    isolationshared visiblereply <b>fixture</b>"));
+    assert!(!markdown.contains("restrictedroot"));
+    assert_eq!(
+        audit(&late, json!({"kind":"export","thread_id":hidden})).0,
+        404
+    );
+    assert_eq!(
+        audit(&other, json!({"kind":"export","thread_id":root})).0,
+        404
+    );
+}

@@ -1,6 +1,7 @@
 //! Fenced project roles, coordinator recovery, and durable lock exclusion.
 
-use super::{activity, bounded, db, fleet, project_access};
+use super::{activity, allocation, bounded, db, fleet, project_access};
+use crate::content_guard::Field;
 use crate::names::is_valid_short_name;
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
@@ -125,6 +126,10 @@ pub(crate) enum Operation {
         fence: Fence,
         input: super::briefing::Handoff,
     },
+    SyncCheck {
+        fence: Fence,
+        input: crate::sync_paths::Report,
+    },
     LockList,
     LockInspect {
         fence: Fence,
@@ -132,6 +137,20 @@ pub(crate) enum Operation {
     LockAcquire {
         fence: Fence,
         key: String,
+    },
+    LockRelease {
+        fence: Fence,
+        key: String,
+        operation_id: String,
+    },
+    SequenceCreate {
+        name: String,
+        start: i64,
+        prefix: Option<String>,
+    },
+    SequenceTake {
+        fence: Fence,
+        input: allocation::Take,
     },
     LockReclaim {
         key: String,
@@ -760,11 +779,7 @@ fn read_lock(tx: &Transaction<'_>, project: &str, key: &str) -> Result<Option<Lo
 }
 
 fn lock_key(key: &str) -> Result<(), AuthError> {
-    if bounded(key, 128)
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-    {
+    if allocation::valid_key(key, 128) {
         Ok(())
     } else {
         Err(AuthError::InvalidName)
@@ -801,7 +816,11 @@ fn acquire(
         if held.role == fence.role && held.epoch == fence.lease_epoch {
             return held.json(tx, project, now, ttl);
         }
-        return Err(AuthError::FleetLockHeld);
+        return Err(AuthError::FleetLockHeld {
+            offline: !live(tx, project, &held.role, Some(held.epoch), now, ttl)?,
+            holder_role: held.role,
+            lease_epoch: held.epoch,
+        });
     }
     let count: i64 = db(tx.query_row(
         "SELECT count(*) FROM fleet_locks WHERE project_id = ?1",
@@ -824,6 +843,59 @@ fn acquire(
     held.json(tx, project, now, ttl)
 }
 
+fn release_lock(
+    tx: &Transaction<'_>,
+    context: &AuthContext,
+    project: &str,
+    key: &str,
+    fence: &Fence,
+    operation: &str,
+    now: SystemTime,
+) -> Result<Value, AuthError> {
+    lock_key(key)?;
+    let operation = crate::server::shared_tasks::uuid(operation)?;
+    let existing: Option<(String, String)> = db(tx
+        .query_row(
+            "SELECT lock_key, audit_id FROM fleet_lock_releases
+             WHERE project_id = ?1 AND holder_role = ?2 AND operation_id = ?3",
+            params![project, fence.role, operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())?;
+    let audit = if let Some((previous_key, audit)) = existing {
+        if previous_key != key {
+            return Err(AuthError::OperationConflict);
+        }
+        audit
+    } else {
+        let held = read_lock(tx, project, key)?.ok_or(AuthError::NotFound)?;
+        if held.role != fence.role || held.epoch != fence.lease_epoch {
+            return Err(AuthError::Forbidden);
+        }
+        let audit = Uuid::new_v4().to_string();
+        db(tx.execute(
+            "INSERT INTO fleet_lock_releases VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                project,
+                fence.role,
+                operation,
+                audit,
+                key,
+                fence.lease_epoch,
+                context.account_id,
+                context.device_id,
+                rfc3339_utc(now)
+            ],
+        ))?;
+        db(tx.execute(
+            "DELETE FROM fleet_locks WHERE project_id = ?1 AND lock_key = ?2",
+            params![project, key],
+        ))?;
+        audit
+    };
+    Ok(json!({"key": key, "released": true, "audit_id": audit, "operation_id": operation}))
+}
+
 fn reclaim(
     tx: &Transaction<'_>,
     context: &AuthContext,
@@ -834,12 +906,13 @@ fn reclaim(
     ttl: i64,
 ) -> Result<Value, AuthError> {
     lock_key(key)?;
-    if !bounded(reason.trim(), 512) {
-        return Err(AuthError::InvalidPayload);
-    }
     let held = read_lock(tx, project, key)?.ok_or(AuthError::NotFound)?;
     if live(tx, project, &held.role, Some(held.epoch), now, ttl)? {
-        return Err(AuthError::FleetLockHeld);
+        return Err(AuthError::FleetLockHeld {
+            holder_role: held.role,
+            lease_epoch: held.epoch,
+            offline: false,
+        });
     }
     let audit_id = Uuid::new_v4();
     db(tx.execute(
@@ -884,6 +957,13 @@ pub(super) fn run(
         } else {
             Err(AuthError::Forbidden)
         }
+    };
+    let scan = |values: &[&str]| {
+        let policy = crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
+        for value in values {
+            policy.scan(Field::Body, value, None)?;
+        }
+        Ok::<(), AuthError>(())
     };
     let result = match op {
         Operation::Handover {
@@ -1042,6 +1122,16 @@ pub(super) fn run(
                 now,
             )?
         }
+        Operation::SyncCheck { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            if !input.valid() {
+                return Err(AuthError::InvalidPayload);
+            }
+            let policy =
+                crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
+            input.check_content(&policy)?;
+            super::touched_paths::replace(&tx, id, &fence, input, now, ttl)?
+        }
         Operation::LockList => list_locks(&tx, id, now, ttl)?,
         Operation::LockInspect { fence } => {
             validate_fence(&tx, context, id, &fence, restore)?;
@@ -1049,17 +1139,51 @@ pub(super) fn run(
         }
         Operation::LockAcquire { fence, key } => {
             validate_fence(&tx, context, id, &fence, restore)?;
+            lock_key(&key)?;
+            scan(&[&key])?;
             db(tx.execute(
                 "UPDATE role_leases SET last_heartbeat_utc = ?3 WHERE project_id = ?1 AND role_name = ?2",
                 params![id, fence.role, rfc3339_utc(now)],
             ))?;
             acquire(&tx, id, &key, &fence, now, ttl)?
         }
+        Operation::LockRelease {
+            fence,
+            key,
+            operation_id,
+        } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            if !live(&tx, id, &fence.role, Some(fence.lease_epoch), now, ttl)? {
+                return Err(AuthError::LeaseRevoked);
+            }
+            release_lock(&tx, context, id, &key, &fence, &operation_id, now)?
+        }
+        Operation::SequenceCreate {
+            name,
+            start,
+            prefix,
+        } => {
+            require_admin()?;
+            let prefix = prefix.as_deref().unwrap_or_default();
+            scan(&[&name, prefix])?;
+            allocation::create(&tx, id, &name, start, prefix)?
+        }
+        Operation::SequenceTake { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            if !live(&tx, id, &fence.role, Some(fence.lease_epoch), now, ttl)? {
+                return Err(AuthError::LeaseRevoked);
+            }
+            allocation::take(&tx, id, &fence, input)?
+        }
         Operation::LockReclaim { key, reason, force } => {
             require_admin()?;
             if !force {
                 return Err(AuthError::InvalidRequest);
             }
+            if !bounded(reason.trim(), 512) {
+                return Err(AuthError::InvalidPayload);
+            }
+            scan(&[reason.trim()])?;
             reclaim(&tx, context, id, &key, &reason, now, ttl)?
         }
     };

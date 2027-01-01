@@ -144,6 +144,11 @@ pub const COMMANDS: &[CommandSpec] = &[
 
 const FLEET_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "sync-check",
+        actions: &["send"],
+        remote_only: true,
+    },
+    CommandSpec {
         name: "ack",
         actions: &["wait"],
         remote_only: true,
@@ -205,6 +210,7 @@ pub fn features(context: &Context, grant: &Grant) -> Value {
             "project": fleet.project, "role": fleet.role, "lease_epoch": fleet.epoch,
             "heartbeat_default_seconds": DEFAULT_FLEET_HEARTBEAT_SECONDS,
             "heartbeat_max_seconds": MAX_FLEET_HEARTBEAT_SECONDS,
+            "sync_paths_max": crate::sync_paths::MAX_PATHS,
         });
     }
     features

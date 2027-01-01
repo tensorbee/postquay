@@ -18,11 +18,13 @@ use uuid::Uuid;
 mod antigravity_acp;
 mod console;
 mod fleet;
+mod fleet_audit;
 mod fleet_mobility;
 mod onboard;
 mod operator_coordination;
 mod operator_memory;
 mod server_admin;
+mod touched_paths;
 mod workspace_setup;
 
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
@@ -335,7 +337,12 @@ enum Route {
         heartbeat_seconds: Option<u64>,
     },
     AgentFleet(Value),
+    FleetAudit(fleet_audit::Options),
     AgentFleetRequest(&'static str),
+    AgentSyncCheckGit {
+        repo: Option<String>,
+        branch: Option<String>,
+    },
     AgentChecklist {
         action: &'static str,
         item: Option<String>,
@@ -658,6 +665,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 Err(error) => failure(error),
             }
         }
+        Route::AgentSyncCheckGit { repo, branch } => {
+            touched_paths::from_git(session.as_deref(), repo.as_deref(), branch.as_deref())
+        }
+        Route::FleetAudit(options) => fleet_audit::run(options),
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -1050,6 +1061,8 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "history"
                         | "coordination"
                         | "fleet"
+                        | "search"
+                        | "thread"
                         | "project"
                         | "skills"
                         | "wake"
@@ -1110,11 +1123,17 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
         [first, rest @ ..]
-            if matches!(first.as_str(), "role" | "coordinator" | "lock" | "topic") =>
+            if matches!(
+                first.as_str(),
+                "role" | "coordinator" | "lock" | "topic" | "sequence"
+            ) =>
         {
             fleet_mobility::route(first, rest)
         }
         [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
+        [first, rest @ ..] if matches!(first.as_str(), "search" | "thread") => {
+            fleet_audit::route(first, rest)
+        }
         [first, rest @ ..] if first == "policy" => fleet::policy_route(rest),
         [first, rest @ ..] if first == "project" => fleet::route(rest, true),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
@@ -3704,8 +3723,8 @@ fn route_agent_checklist(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
-    if exact(args, &["sync-check", "--stdin", "--json"]) {
-        return Route::AgentFleetRequest("sync_check");
+    if args.first().is_some_and(|command| command == "sync-check") {
+        return touched_paths::route(&args[1..]);
     }
     if exact(args, &["approval", "request", "--stdin", "--json"]) {
         return Route::AgentFleetRequest("approval_request");
@@ -4030,7 +4049,7 @@ fn route_agent(args: &[String]) -> Route {
             },
             Err(error) => Route::Failure(error),
         },
-        "ack" | "job" | "topic" => fleet_mobility::route_agent(args),
+        "ack" | "job" | "topic" | "lock" | "sequence" => fleet_mobility::route_agent(args),
         "wait" => match parse_wait_args(args) {
             Ok((timeout_seconds, after_seq, heartbeat_seconds)) => Route::AgentWait {
                 timeout_seconds,
@@ -6559,6 +6578,8 @@ Project fleets:
   postquay policy set --stdin [--project NAME] [--profile NAME] [--json]
   postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
   postquay fleet [--project NAME] [--profile NAME] [--json]
+  postquay search QUERY [--project NAME] [--profile NAME] [--limit N] [--json]
+  postquay thread ID --export md [--profile NAME]
   postquay role claim ROLE --project NAME [--force-handover] [--harness NAME]
                          [--resume-command COMMAND] [--operation-id ID] [--json]
   postquay role ack SEQ [--json]
@@ -6568,6 +6589,8 @@ Project fleets:
   postquay coordinator grant ROLE --project NAME [--expected-revision N]
   postquay coordinator claim [--expected-revision N]
   postquay lock acquire KEY [--json]
+  postquay lock release KEY --operation-id UUID [--json]
+  postquay sequence create NAME --project NAME [--start N] [--prefix PREFIX] [--json]
   postquay lock list [--project NAME] [--json]
   postquay lock reclaim KEY --project NAME --force --reason REASON
   postquay topic create TOPIC --project NAME [--json]
@@ -7123,7 +7146,7 @@ Project fleets:
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
-  postquay agent context --json
+  postquay agent context --json  Read the session binding, commands, limits and features.
   postquay agent decision pin --stdin [--scope channel|project] --json
   postquay agent decision supersede --stdin [--scope channel|project] --json
   postquay agent decisions [--active] [--scope channel|project] [--after SEQ] --json
@@ -7134,10 +7157,13 @@ Project fleets:
   postquay agent handoff --note TEXT [--operation-id UUID] --json
   postquay agent lock list --json
   postquay agent lock acquire KEY --json
+  postquay agent lock release KEY --operation-id UUID --json
+  postquay agent sequence take NAME [--count N] --operation-id UUID --json
+  postquay agent sync-check --repo NAME --branch NAME --paths PATH... --json
+  postquay agent sync-check --repo NAME --branch NAME --clear --json
+  postquay agent sync-check --from-git --json
   postquay agent sync-check --stdin --json
-  postquay agent approval request --stdin --json Read the session binding plus the versioned
-                                capability block: protocol, commands, limits and
-                                features.
+  postquay agent approval request --stdin --json
   postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from
                                 JSON on stdin; local channels commit locally and

@@ -1,9 +1,11 @@
 //! Organisation-scoped fleets and device-owned role leases.
 
 mod activity;
+mod allocation;
 mod briefing;
 mod checklist;
 mod mobility;
+mod touched_paths;
 pub(crate) use mobility::{Fence, expire_due, validate_fence};
 
 use crate::names::is_valid_short_name;
@@ -48,6 +50,9 @@ pub(crate) enum Request {
         project: String,
         operation: mobility::Operation,
     },
+    Audit {
+        input: super::fleet_audit::Request,
+    },
     Register {
         project: String,
         role: String,
@@ -61,14 +66,15 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    fn project(&self) -> &str {
+    fn project(&self) -> Option<&str> {
         match self {
             Self::Create { project, .. }
             | Self::View { project }
             | Self::Attach { project, .. }
             | Self::Grant { project, .. }
             | Self::Mobility { project, .. }
-            | Self::Register { project, .. } => project,
+            | Self::Register { project, .. } => Some(project),
+            Self::Audit { .. } => None,
         }
     }
 }
@@ -183,7 +189,10 @@ fn mutate(
 ) -> Result<Value, AuthError> {
     let transaction = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
     membership::require_active_member(&transaction, context)?;
-    let project = request.project().to_owned();
+    let project = request
+        .project()
+        .ok_or(AuthError::InvalidRequest)?
+        .to_owned();
     let stamp = rfc3339_utc(now);
     match request {
         Request::Create { agent, .. } => {
@@ -304,7 +313,10 @@ fn mutate(
             }
             mobility::set_mailbox(&transaction, &id, &role)?;
         }
-        Request::View { .. } | Request::Attach { .. } | Request::Mobility { .. } => {
+        Request::View { .. }
+        | Request::Attach { .. }
+        | Request::Mobility { .. }
+        | Request::Audit { .. } => {
             unreachable!("separate route operation")
         }
     }
@@ -347,7 +359,10 @@ pub(crate) async fn command(
     let Ok(Json(request)) = payload else {
         return AuthError::InvalidPayload.into_response();
     };
-    if !is_valid_short_name(request.project()) {
+    if request
+        .project()
+        .is_some_and(|name| !is_valid_short_name(name))
+    {
         return AuthError::InvalidName.into_response();
     }
     let Some(runtime) = state.auth() else {
@@ -356,6 +371,11 @@ pub(crate) async fn command(
     let stream = state.stream();
     let restore = state.restore_epoch;
     let result = match request {
+        Request::Audit { input } => {
+            runtime
+                .read(move |connection| super::fleet_audit::read(connection, &context, input))
+                .await
+        }
         Request::View { project } => match runtime
             .writer
             .run(move |db, now| mobility::observed_fleet(db, &context, &project, now, restore))

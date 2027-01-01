@@ -891,6 +891,7 @@ pub enum WorkerOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ErrorDetails {
     pub violation: Option<crate::content_guard::Violation>,
+    pub lock: Option<(String, i64, bool)>,
     pub reason: Option<String>,
     pub earliest_purge_at: Option<String>,
     pub phase: Option<String>,
@@ -3737,6 +3738,18 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                         error?
                             .get("details")
                             .and_then(crate::content_guard::Violation::from_reply)
+                    })
+                    .flatten(),
+                lock: (other == "lock_held")
+                    .then(|| {
+                        let details = error?.get("details")?;
+                        let role = details["holder_role"].as_str()?;
+                        let epoch = details["lease_epoch"].as_i64()?;
+                        let status = details["status"].as_str()?;
+                        (crate::names::is_valid_short_name(role)
+                            && epoch > 0
+                            && matches!(status, "held" | "holder_offline"))
+                        .then(|| (role.to_owned(), epoch, status == "holder_offline"))
                     })
                     .flatten(),
                 reason: field("reason"),

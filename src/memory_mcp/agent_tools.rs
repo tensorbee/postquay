@@ -125,12 +125,13 @@ impl AgentTool {
                 json!(["action"]),
             ),
             Self::Lock => (
-                "Inspect or acquire a fenced project lock.",
-                json!({"action":{"type":"string","enum":["list","acquire"]},"key":{"type":"string"}}),
+                "Inspect, acquire or release a fenced project lock.",
+                json!({"action":{"type":"string","enum":["list","acquire","release"]},
+                       "key":{"type":"string"},"operation_id":{"type":"string","format":"uuid"}}),
                 json!(["action"]),
             ),
             Self::SyncCheck => (
-                "Check touched-file overlap when the connected server supports it.",
+                "Replace the active role's touched paths and report overlaps in the repository.",
                 json!({"repo":{"type":"string"},"branch":{"type":"string"},
                        "paths":{"type":"array","items":{"type":"string"}}}),
                 json!(["repo", "branch", "paths"]),
@@ -242,9 +243,11 @@ impl AgentTool {
                 let kind = match (
                     args.remove("action").as_ref().and_then(Value::as_str),
                     args.contains_key("key"),
+                    args.contains_key("operation_id"),
                 ) {
-                    (Some("list"), false) => "lock_inspect",
-                    (Some("acquire"), true) => "lock_acquire",
+                    (Some("list"), false, false) => "lock_inspect",
+                    (Some("acquire"), true, false) => "lock_acquire",
+                    (Some("release"), true, true) => "lock_release",
                     _ => return Err(ErrorBody::invalid_payload()),
                 };
                 args.insert("kind".into(), json!(kind));

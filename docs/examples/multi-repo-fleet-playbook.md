@@ -153,6 +153,10 @@ Coordination Discipline:
   `postquay agent handoff --note "..."`.
 ```
 
+For a migration slot, acquire a project key such as `postquay lock acquire migrations:root:V0034 --json`. A conflicting request returns the current holder role, lease epoch and health. Release the key from its holder workspace with `postquay lock release migrations:root:V0034 --operation-id UUID --json`. Generate a UUID for each new release and reuse it only to retry that release. The server records the actor and role epoch.
+
+A project operator can create a sequence pool with `postquay sequence create story-keys:F-Z --project clinical-imaging --start 25 --prefix F-Z --json`. In an approved role session, use `postquay agent sequence take story-keys:F-Z --operation-id UUID --json` and read the returned number and label, such as `F-Z025`. A reservation can request up to 100 contiguous numbers with `--count`. Reuse the same operation ID and count if a response is lost. Once reserved, a number is consumed even if the role never uses it.
+
 ### 4.2 Parallel Monorepo Lanes (`int` and `acme2` on `acme-app`)
 
 ```markdown
@@ -164,14 +168,16 @@ Startup & Context-Clear Routine:
 2. Keep `postquay agent wait --heartbeat 30s --json` running in the background.
 
 Collision-Free Monorepo Rules:
-- Before creating a SQL migration or story key, reserve it atomically from the
-  server (never guess or copy from local files):
-  - `postquay lock next --pool migrations:root --for F-Z003`
-  - `postquay lock next --pool migrations:z4   --for F-Y769`
-  - `postquay lock next --pool story-keys`
-- Before editing shared modules or opening a PR, run:
-  `postquay agent sync-check --repo acme-app --from-git`
-  Resolve any flagged overlap with the owning role before pushing.
+- Before creating a SQL migration or story key, reserve it from the project's
+  pool using `postquay agent sequence take migrations:root --operation-id UUID --json`
+  or `postquay agent sequence take story-keys:F-Z --operation-id UUID --json`.
+- Before editing shared modules, register the planned paths with
+  `postquay agent sync-check --repo acme-app --branch feature --paths src/main.rs --json`.
+  During work, refresh from the checkout with
+  `postquay agent sync-check --from-git --json`. The result identifies exact
+  path overlaps with live roles on the same repository, including other branches.
+  Clear the set when you finish with
+  `postquay agent sync-check --repo acme-app --branch feature --clear --json`.
 - During long Rust, SQL or Docker test gates, report progress so `infra` knows
   you are working and not stuck:
   `postquay agent job start --label "Wave 2 18-stage Linux gate"`
@@ -180,6 +186,12 @@ Collision-Free Monorepo Rules:
 - Request reviews against fixed Git commits using `postquay agent review request`.
 - Before compacting or ending your session, run `postquay agent handoff --note "..."`.
 ```
+
+To trace an earlier ruling, run `postquay search "blue plan" --project clinical-imaging --json`.
+Search includes retained messages, decisions, handoffs and lease handovers that the signed-in
+profile can see. A hit can name its source thread. Export that thread with
+`postquay thread THREAD_ID --export md > thread.md`. The export includes retained visible
+messages, omits inaccessible references and refuses documents larger than 256 KiB.
 
 ### 4.3 Cloud Infrastructure / IaC Lane (`build` on `acme-infra`)
 

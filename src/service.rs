@@ -1743,7 +1743,7 @@ fn daemon_loop(
                                     }
                                 }
                             }
-                            if let Err(error) = policy.message(content_payload(value)) {
+                            if let Err(error) = check_outbound_content(value, &policy) {
                                 answer(connection, failure(content_request_id(value), error));
                                 continue;
                             }
@@ -2289,7 +2289,7 @@ fn offline_content(
 
 fn fleet_content_write(operation: &Value) -> bool {
     match operation["kind"].as_str() {
-        Some("topic_send" | "handoff") => true,
+        Some("topic_send" | "handoff" | "sync_check") => true,
         Some("decisions" | "checklist") => operation["input"]["action"] != "list",
         _ => false,
     }
@@ -2309,6 +2309,24 @@ fn content_payload(value: &Value) -> &Value {
         Some("review_mutate") => &value["input"]["action"],
         _ => value,
     }
+}
+
+fn check_outbound_content(
+    value: &Value,
+    policy: &crate::content_guard::Policy,
+) -> Result<(), ErrorBody> {
+    if value["command"] == "fleet_agent" && value["operation"]["kind"] == "sync_check" {
+        let report: crate::sync_paths::Report =
+            serde_json::from_value(value["operation"]["input"].clone())
+                .map_err(|_| ErrorBody::invalid_payload())?;
+        if !report.valid() {
+            return Err(ErrorBody::invalid_payload());
+        }
+        return report
+            .check_content(policy)
+            .map_err(|violation| violation.error());
+    }
+    policy.message(content_payload(value))
 }
 
 fn content_request_id(value: &Value) -> String {
@@ -2342,7 +2360,7 @@ fn outbound_content(
     };
     let (context, grant) = authorize_session(sessions, token, journal, command)?;
     let policy = crate::content_guard::workspace(Path::new(&grant.root))?;
-    policy.message(content_payload(value))?;
+    check_outbound_content(value, &policy)?;
     Ok(Some((context, policy)))
 }
 
@@ -14597,7 +14615,14 @@ fn remote_command(
         "fleet"
             if matches!(
                 value["input"]["operation"]["kind"].as_str(),
-                Some("topic_send" | "checklist" | "brief" | "handoff")
+                Some(
+                    "topic_send"
+                        | "checklist"
+                        | "brief"
+                        | "handoff"
+                        | "sequence_take"
+                        | "sync_check"
+                )
             ) =>
         {
             Some(DispatchResult::Reply(
@@ -19925,15 +19950,32 @@ fn agent_fleet_command(
             .get("operation")
             .ok_or_else(ErrorBody::invalid_payload)?;
         let write = fleet_content_write(operation);
-        let future = matches!(
+        let future = operation["kind"] == "approval_request";
+        let allocation = matches!(
             operation["kind"].as_str(),
-            Some("sync_check" | "approval_request")
+            Some("lock_acquire" | "lock_release" | "sequence_take")
         );
-        let capability = if write || future { "send" } else { "wait" };
+        let capability = if write || future || allocation {
+            "send"
+        } else {
+            "wait"
+        };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
         if write {
-            crate::content_guard::workspace(Path::new(&grant.root))?
-                .message(content_payload(value))?;
+            check_outbound_content(
+                value,
+                &crate::content_guard::workspace(Path::new(&grant.root))?,
+            )?;
+        }
+        if operation["kind"] == "lock_acquire" {
+            let policy = crate::content_guard::workspace(Path::new(&grant.root))?;
+            policy
+                .scan(
+                    crate::content_guard::Field::Body,
+                    field(operation, "key")?,
+                    None,
+                )
+                .map_err(|violation| violation.error())?;
         }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
         if future {
@@ -19947,6 +19989,9 @@ fn agent_fleet_command(
                     | "check"
                     | "lock_acquire"
                     | "lock_inspect"
+                    | "lock_release"
+                    | "sequence_take"
+                    | "sync_check"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
@@ -20081,6 +20126,18 @@ fn fleet_command(
         let action = field(input, "action")?;
         let project = input["project"].as_str().unwrap_or_default();
         let request = match action {
+            "audit" => {
+                reject_fields(input, &["action", "input"])?;
+                let request: crate::server::fleet_audit::Request =
+                    serde_json::from_value(input["input"].clone())
+                        .map_err(|_| ErrorBody::invalid_payload())?;
+                if let crate::server::fleet_audit::Request::Search { query, .. } = request {
+                    crate::content_guard::Policy::default()
+                        .scan(crate::content_guard::Field::Body, &query, None)
+                        .map_err(|violation| violation.error())?;
+                }
+                WorkerRequest::Fleet(input.clone())
+            }
             "content_policy_set" => {
                 let rules: crate::content_guard::Rules =
                     serde_json::from_value(input["policy"].clone())
@@ -20113,14 +20170,14 @@ fn fleet_command(
                 project: project.to_owned(),
                 view: action == "view",
                 mutating: match (action, input["operation"]["kind"].as_str()) {
-                    ("view", _) | ("mobility", Some("brief" | "lock_inspect")) => false,
+                    ("view" | "audit", _) | ("mobility", Some("brief" | "lock_inspect")) => false,
                     ("mobility", Some("checklist")) => {
                         input["operation"]["input"]["action"] != "list"
                     }
                     _ => true,
                 },
                 attach: action == "attach",
-                mobility: matches!(action, "mobility" | "content_policy_set"),
+                mobility: matches!(action, "mobility" | "content_policy_set" | "audit"),
             },
         })
     })();
@@ -21099,6 +21156,14 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
                 return error;
             };
             let mut map = serde_json::Map::new();
+            if let Some((role, epoch, offline)) = &details.lock {
+                map.insert("holder_role".into(), json!(role));
+                map.insert("lease_epoch".into(), json!(epoch));
+                map.insert(
+                    "status".into(),
+                    json!(if *offline { "holder_offline" } else { "held" }),
+                );
+            }
             if let Some(reason) = &details.reason {
                 map.insert("reason".into(), json!(reason));
             }

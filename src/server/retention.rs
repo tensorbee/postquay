@@ -5591,8 +5591,33 @@ mod tests {
     /// The one writer retires a batch, so a long history must not cost more.
     #[test]
     fn a_batch_of_a_trim_reads_only_its_own_threads() {
+        let short_baseline = trim_batch_steps(250, false);
+        let short = trim_batch_steps(250, true);
+        let long_baseline = trim_batch_steps(2_000, false);
+        let long = trim_batch_steps(2_000, true);
+        assert!(long_baseline < 20 * (2 * TRIM_BATCH_THREADS as i64 + 2_000));
+        // Measure the index's additional cost separately from the existing
+        // retirement queries. The same batch must stay bounded as history grows.
+        let short_index = short - short_baseline;
+        let long_index = long - long_baseline;
+        assert!(
+            long_index < short_index + 6_000 && short_index < 75_000 && long_index < 75_000,
+            "{short_index} extra steps with 250 unrelated messages, {long_index} with 2,000"
+        );
+    }
+
+    fn trim_batch_steps(unrelated: i64, maintain_audit_index: bool) -> i64 {
         use std::sync::atomic::{AtomicI64, Ordering};
         let (mut connection, channel_id, org_id, _, now) = fixture();
+        if !maintain_audit_index {
+            connection
+                .execute_batch(
+                    "DROP TRIGGER fleet_audit_message_index;
+                 DROP TRIGGER fleet_audit_message_delete;
+                 DROP TRIGGER fleet_audit_retirement_delete;",
+                )
+                .expect("measure the base retirement work");
+        }
         let now_text = rfc3339_utc(now);
         let job_id = Uuid::new_v4().to_string();
         insert_trim_job(
@@ -5629,7 +5654,7 @@ mod tests {
             )
             .expect("session");
         let transaction = connection.transaction().expect("transaction");
-        let count = 2 * TRIM_BATCH_THREADS as i64 + 2_000;
+        let count = 2 * TRIM_BATCH_THREADS as i64 + unrelated;
         for index in 0..count {
             let id = Uuid::new_v4().to_string();
             transaction
@@ -5741,7 +5766,7 @@ mod tests {
         assert!(qualifies.expect("operator"));
         let action = retire_batch(&transaction, &job, &now_text, false).expect("batch");
         assert!(matches!(action, TrimStepAction::Continue));
-        let taken = steps.load(Ordering::Relaxed);
+        let batch_steps = steps.load(Ordering::Relaxed);
         let states: String = transaction
             .query_row(
                 "SELECT group_concat(state || n) FROM (SELECT state, count(*) AS n
@@ -5751,8 +5776,6 @@ mod tests {
             )
             .expect("states");
         assert_eq!(states, "retired48,skipped2");
-        // About 500 steps for each thread of the batch, and none for the others.
-        assert!(taken < 20 * count, "{taken} steps for {count} messages");
         transaction
             .execute("UPDATE trim_jobs SET phase = 'reclaiming'", [])
             .expect("reclaiming");
@@ -5776,6 +5799,7 @@ mod tests {
         trim_files_done(&mut connection, &job_id, &report, now).expect("files");
         let taken = steps.load(Ordering::Relaxed);
         assert!(taken < 40 * count, "{taken} steps for 50 files");
+        batch_steps
     }
 
     #[test]
