@@ -287,6 +287,30 @@ fn codex_config(input: Option<&str>, binary: &str) -> Result<Option<String>, Err
     Ok(Some(document.to_string()))
 }
 
+pub(super) fn configured(root: &Path, host: Harness) -> bool {
+    let path = root.join(host.config);
+    if std::fs::symlink_metadata(&path).map_or(true, |meta| {
+        !meta.is_file() || meta.len() > MAX_CONFIG_BYTES
+    }) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let (Ok(content), Ok(binary)) = (std::str::from_utf8(&bytes), mcp_executable()) else {
+        return false;
+    };
+    let Some(binary) = binary.to_str() else {
+        return false;
+    };
+    let result = if host.name == "codex" {
+        codex_config(Some(content), binary)
+    } else {
+        json_config(Some(content), binary, host.name == "opencode")
+    };
+    matches!(result, Ok(None))
+}
+
 fn invalid_config() -> ErrorBody {
     ErrorBody::new(
         "harness_config_invalid",

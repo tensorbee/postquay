@@ -106,3 +106,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S21 · [F-102 Explain and preview the selected briefing](as-built/S21/F-102.md) · 2027-01-01
 - S21 · [F-103 Opt-in briefing on supported harness startup](as-built/S21/F-103.md) · 2027-01-01
 - S21 · [F-104 Resume quality and recovery pilot](as-built/S21/F-104.md) · 2027-01-01
+- S22 · [F-105 Guided first message and setup diagnostics](as-built/S22/F-105.md) · 2027-01-01

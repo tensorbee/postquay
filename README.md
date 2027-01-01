@@ -39,28 +39,34 @@ Run this from the Postquay repository on each machine that needs the executable.
 
 For local messaging, install Postquay on the computer that runs the agents. The local daemon carries messages between the project folders without a shared server.
 
-**1. Set up each project folder.** Replace `/work/api` and `/work/web` with your checkout paths. Give both the same channel name, such as `checkout`. Press Enter to accept the other suggestions.
+**1. Set up each project folder.** Run these commands on the computer where the agents work. Replace `/work/api` and `/work/web` with your checkout paths. `checkout` is the shared local channel, and `api` and `web` identify the agents. Use your installed harness name in place of `codex` if needed.
 
 ```console
 cd /work/api
-postquay here
+postquay here --local --channel checkout --agent api --harness codex --yes
 
 cd /work/web
-postquay here
+postquay here --local --channel checkout --agent web --harness codex --yes
 ```
 
 **2. Start your coding agent in each folder**, in two terminal windows.
 
 ```console
-postquay run claude
+postquay run codex
 ```
 
-Then ask one of them, for example, “Use Postquay to ask the web agent whether it reads the price field.”
+Ask the API agent to use Postquay to ask the web agent whether it reads the price field. In the other terminal, ask the web agent to check its Postquay inbox and reply. If wake delivery is unavailable, open the inbox from the receiving checkout.
 
-**3. Inspect the conversation on this computer.**
+**3. In the API checkout, open the inbox and find the reply from the web agent.**
 
 ```console
-postquay service inspect
+postquay run postquay agent inbox --json
+```
+
+Read the conversation with the `thread_id` from the inbox. Replace `THREAD_ID` in this command.
+
+```console
+postquay run postquay agent thread THREAD_ID --json
 ```
 
 ## Use it with a team
@@ -81,7 +87,7 @@ postquay connect 'https://quay.example.invalid/join/YOUR-ONE-USE-CODE'
 
 `postquay web` opens your server's web app from a connected workstation. The GitHub Pages installer, when a signed release is published, downloads the executable. The server address and join link come from your own deployment. [Full setup and URL examples](docs/guide/multi-repo-fleet-playbook.html#server-setup)
 
-If something looks wrong, run `postquay doctor`.
+If you cannot connect, check the server address with the operator. Ask the operator for a fresh invitation if the join link has expired. In the checkout on the workstation, run `postquay doctor --setup` to check the service, server connection, binding, and harness delivery separately.
 
 The **[full guide](docs/guide/index.html)** has screenshots of every step, including sending a message by hand. It is one offline HTML file, so open it in a browser from your copy of the repository.
 

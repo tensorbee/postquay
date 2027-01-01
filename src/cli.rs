@@ -536,6 +536,8 @@ struct DoctorOptions {
     json: bool,
     bundle: Option<String>,
     require_service: bool,
+    setup: bool,
+    harness: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1247,13 +1249,14 @@ fn route_queue(args: &[String]) -> Route {
     }
 }
 
-/// `postquay doctor [--json] [--bundle PATH] [--require-service]`. A repeated
-/// flag is a usage refusal, never a silent override.
+/// Doctor flags are single-valued, including the optional setup harness.
 fn route_doctor(args: &[String]) -> Route {
     let mut options = DoctorOptions {
         json: false,
         bundle: None,
         require_service: false,
+        setup: false,
+        harness: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -1272,6 +1275,21 @@ fn route_doctor(args: &[String]) -> Route {
                 options.require_service = true;
                 index += 1;
             }
+            "--setup" if !options.setup => {
+                options.setup = true;
+                index += 1;
+            }
+            "--setup" => return Route::Failure(ErrorBody::invalid_request()),
+            "--harness" => {
+                let Some(name) = args.get(index + 1) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                if options.harness.is_some() || !workspace_setup::valid_harness(name) {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.harness = Some(name.clone());
+                index += 2;
+            }
             "--bundle" => {
                 if options.bundle.is_some() {
                     return Route::Failure(ErrorBody::invalid_request());
@@ -1287,6 +1305,9 @@ fn route_doctor(args: &[String]) -> Route {
             }
             _ => return Route::Failure(ErrorBody::unsupported()),
         }
+    }
+    if options.harness.is_some() && !options.setup {
+        return Route::Failure(ErrorBody::invalid_request());
     }
     Route::Doctor(options)
 }
@@ -4954,7 +4975,12 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
         require_service: options.require_service,
     };
     match crate::doctor::run(&doctor_options) {
-        Ok(report) => {
+        Ok(mut report) => {
+            if options.setup {
+                report
+                    .checks
+                    .extend(onboard::setup_checks(options.harness.as_deref()));
+            }
             let envelope = report.envelope();
             if let Some(path) = bundle.as_deref()
                 && let Err(error) = crate::doctor::write_bundle(path, &envelope)
@@ -6761,7 +6787,7 @@ Project fleets:
                 [--harness auto|claude-code|codex|antigravity|opencode|pi|omp|grok] [--yes]
                                 Set up the workspace and its harness's local MCP.
   postquay here [--channel NAME] [--agent NAME] [--profile NAME] [--local]
-                [--yes]
+                [--harness NAME] [--yes]
                                 Join or create the channel, bind this folder and
                                 start receiving. --local uses no server.
   postquay --version [--json]
@@ -6879,7 +6905,9 @@ Project fleets:
                                 never changes the login session itself.
   postquay service uninstall-at-login
                                 Remove the owned Linux unit or macOS plist.
-  postquay doctor [--json] [--bundle PATH] [--require-service]
+  postquay doctor [--json] [--bundle PATH] [--require-service] [--setup [--harness NAME]]
+                                --setup checks the current workspace, saved
+                                connection and harness delivery capability.
                                 Client-install diagnostic: binary, install,
                                 state, read-only journal, service, profile and
                                 channel counts, disk, login and updates. It
@@ -8234,6 +8262,9 @@ mod tests {
                 "--bundle",
                 "/tmp/diagnostics.json",
                 "--require-service",
+                "--setup",
+                "--harness",
+                "codex",
             ]),
             false,
         ) {
@@ -8241,6 +8272,8 @@ mod tests {
                 assert!(options.json);
                 assert_eq!(options.bundle.as_deref(), Some("/tmp/diagnostics.json"));
                 assert!(options.require_service);
+                assert!(options.setup);
+                assert_eq!(options.harness.as_deref(), Some("codex"));
             }
             _ => panic!("expected the doctor route"),
         }
@@ -8251,6 +8284,9 @@ mod tests {
             &["doctor", "--bundle"][..],
             &["doctor", "--bundle", "--json"][..],
             &["doctor", "--bundle", ""][..],
+            &["doctor", "--setup", "--setup"][..],
+            &["doctor", "--harness", "codex"][..],
+            &["doctor", "--setup", "--harness", "unknown"][..],
         ] {
             match route(&args(values), false) {
                 Route::Failure(error) => assert_eq!(error.code, "invalid_request", "{values:?}"),

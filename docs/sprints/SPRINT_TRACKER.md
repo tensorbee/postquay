@@ -108,3 +108,4 @@ Generated from done stories and completion records.
 | F-102 | Explain and preview the selected briefing | S21 | M | not measured | 2027-01-01 |
 | F-103 | Opt-in briefing on supported harness startup | S21 | M | not measured | 2027-01-01 |
 | F-104 | Resume quality and recovery pilot | S21 | M | not measured | 2027-01-01 |
+| F-105 | Guided first message and setup diagnostics | S22 | M | not measured | 2027-01-01 |

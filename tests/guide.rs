@@ -384,7 +384,12 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
         if program != Some("postquay") {
             continue;
         }
-        let args: Vec<String> = tokens.into_iter().skip(1).collect();
+        let mut args: Vec<String> = tokens.into_iter().skip(1).collect();
+        if matches!(args.as_slice(), [run, executable, ..] if run == "run" && executable == "postquay")
+        {
+            // The nested command is the CLI used by the approved workspace session.
+            args.drain(..2);
+        }
         let separator = args
             .iter()
             .position(|token| token == "--")

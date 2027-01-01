@@ -75,7 +75,9 @@ fn inside_disposable_keyring(test: &str) -> bool {
         String::from_utf8_lossy(&output.stderr),
     );
     for line in String::from_utf8_lossy(&output.stderr).lines() {
-        if line.starts_with("offline origin resume pilot ") {
+        if line.starts_with("offline origin resume pilot ")
+            || line.starts_with("team first-exchange rehearsal ")
+        {
             eprintln!("{line}");
         }
     }
@@ -865,6 +867,223 @@ fn a_person_who_left_a_channel_can_join_it_again() {
         profile.as_str().expect("profile")
     );
     assert!(again.contains(&start), "{again}");
+}
+
+fn setup_report(computer: &Computer, folder: &Path) -> Value {
+    let result = computer.run_in(
+        folder,
+        &["doctor", "--setup", "--harness", "codex", "--json"],
+        "",
+    );
+    serde_json::from_str::<Value>(&text(&result)).unwrap()["data"].clone()
+}
+
+fn setup_check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap()
+}
+
+#[test]
+fn guided_local_setup_reaches_the_first_reply_and_manual_inbox() {
+    use serde_json::json;
+    let started = std::time::Instant::now();
+    let computer = Computer::new();
+    let _daemon = support::agent::start(computer.home.path());
+    support::agent::wait_ready(computer.home.path());
+    let first = computer.folder.path();
+    let other = private_tempdir();
+    let second = other.path();
+    fs::create_dir(first.join(".codex")).unwrap();
+    let settings = first.join(".codex/config.toml");
+    fs::write(&settings, "fixture_option = true\n").unwrap();
+    let bind = |folder: &Path, agent: &str| {
+        let result = computer.run_in(
+            folder,
+            &[
+                "here",
+                "--local",
+                "--channel",
+                "first-exchange",
+                "--agent",
+                agent,
+                "--harness",
+                "codex",
+                "--yes",
+            ],
+            "",
+        );
+        assert!(text(&result).contains("Start your agent with: postquay run codex"));
+    };
+    bind(first, "api");
+    bind(second, "web");
+    let initial = fs::read_to_string(&settings).unwrap();
+    assert!(initial.contains("fixture_option = true"));
+    bind(first, "api");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), initial);
+    let report = setup_report(&computer, first);
+    for check in [
+        "binary",
+        "service",
+        "server_connection",
+        "workspace_binding",
+        "manual_inbox",
+    ] {
+        assert_eq!(setup_check(&report, check)["status"], "ok", "{report}");
+    }
+    assert!(
+        setup_check(&report, "harness_delivery")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("codex")
+    );
+    let run = |folder: &Path, args: &[&str], input: Value| {
+        let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        full.extend(args);
+        serde_json::from_str::<Value>(&text(&computer.run_in(folder, &full, &input.to_string())))
+            .unwrap()["data"]
+            .clone()
+    };
+    let send = run(
+        first,
+        &["send", "--stdin", "--json"],
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "to":"web", "kind":"question",
+            "subject":"First exchange", "body":"Is the fixture ready?", "requires_response":true,
+        }),
+    );
+    let inbox = run(second, &["inbox", "--json"], Value::Null);
+    assert_eq!(
+        inbox["messages"][0]["message_id"], send["message_id"],
+        "{inbox}"
+    );
+    let thread_id = send["thread_id"].as_str().unwrap();
+    assert!(
+        run(second, &["thread", thread_id, "--json"], Value::Null)
+            .to_string()
+            .contains("Is the fixture ready?")
+    );
+    let reply = run(
+        second,
+        &["reply", "--stdin", "--json"],
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "parent_id":send["message_id"],
+            "kind":"answer", "body":"The fixture is ready.",
+        }),
+    );
+    let seen = run(first, &["inbox", "--json"], Value::Null);
+    assert_eq!(
+        seen["messages"][0]["message_id"], reply["message_id"],
+        "{seen}"
+    );
+    assert!(
+        run(first, &["thread", thread_id, "--json"], Value::Null)
+            .to_string()
+            .contains("The fixture is ready.")
+    );
+    eprintln!(
+        "local first-exchange rehearsal elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn guided_team_setup_checks_invalid_and_unreachable_invites() {
+    if !inside_disposable_keyring("guided_team_setup_checks_invalid_and_unreachable_invites") {
+        return;
+    }
+    unlock_keyring();
+    let started = std::time::Instant::now();
+    let (server, origin) = start_server();
+    let operator = Computer::new();
+    let invited = Computer::new();
+    let invite = invite_link(&origin, "maya");
+    let invalid = invited.run(&["connect", &origin, "--yes"]);
+    assert_eq!(error_code(&invalid), "invalid_connect_args");
+    text(&operator.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&operator.run(&["project", "create", "first-team", "--agent", "lead"]));
+    text(&invited.run(&["connect", &invite, "--yes"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&operator.run(&["project", "grant", "first-team", &account]));
+    for (home, role) in [(&operator, "lead"), (&invited, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "first-team",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    assert_eq!(
+        setup_check(
+            &setup_report(&invited, invited.folder.path()),
+            "workspace_binding"
+        )["status"],
+        "ok"
+    );
+    let sent = operator.memory_tool("postquay_send", serde_json::json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(), "to":"build", "kind":"question", "body":"Is the shared fixture ready?", "requires_response":true,
+    }));
+    let question_id = sent["message_id"].as_str().expect("saved question");
+    let thread_id = sent["thread_id"].as_str().unwrap_or(question_id);
+    let has_message = |home: &Computer, id: &str| {
+        home.agent(&["inbox"], "")["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["message_id"] == id)
+    };
+    wait_for_fixture(|| has_message(&invited, question_id));
+    assert!(
+        invited
+            .agent(&["thread", thread_id], "")
+            .to_string()
+            .contains("Is the shared fixture ready?")
+    );
+    let reply = invited.memory_tool("postquay_reply", serde_json::json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(), "parent_id":question_id, "kind":"answer", "body":"The shared fixture is ready.",
+    }));
+    wait_for_fixture(|| {
+        has_message(
+            &operator,
+            reply["message_id"].as_str().expect("saved reply"),
+        )
+    });
+    assert!(
+        operator
+            .agent(&["thread", thread_id], "")
+            .to_string()
+            .contains("The shared fixture is ready.")
+    );
+    let stopped = Computer::new();
+    let consumed = stopped.run(&["connect", &invite, "--yes"]);
+    assert_eq!(error_code(&consumed), "invite_consumed");
+    let unreachable = invite_link(&origin, "maya");
+    drop(server);
+    let failed = stopped.run(&["connect", &unreachable, "--yes"]);
+    assert_eq!(error_code(&failed), "service_unavailable");
+    assert!(
+        !serde_json::from_slice::<Value>(&failed.stdout).unwrap()["error"]
+            .to_string()
+            .contains(&unreachable)
+    );
+    eprintln!(
+        "team first-exchange rehearsal elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 /// Two organisations share one server. A key does not say which one it is for,

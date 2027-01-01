@@ -69,7 +69,7 @@ pub struct Check {
 }
 
 impl Check {
-    fn ok(name: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn ok(name: &'static str, detail: impl Into<String>) -> Self {
         Self {
             name,
             status: CheckStatus::Ok,
@@ -78,7 +78,7 @@ impl Check {
         }
     }
 
-    fn warn(name: &'static str, code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn warn(name: &'static str, code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             name,
             status: CheckStatus::Warn,
