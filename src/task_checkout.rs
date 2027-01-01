@@ -116,6 +116,7 @@ pub fn annotate_response(mut envelope: Value, shared: bool) -> Value {
                 checkout["worktree"] = json!(root);
                 checkout["binding_id"] = json!(binding);
                 crate::focused_briefing::observe(packet, checkout, binding.as_deref());
+                crate::focused_briefing::update_revision_match(&mut envelope["data"]);
             } else {
                 annotate(&root, binding.as_deref(), &mut envelope["data"]);
             }

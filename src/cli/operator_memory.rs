@@ -60,16 +60,20 @@ fn task_id(args: &[String]) -> Result<Input, ErrorBody> {
 }
 
 fn task_resume(args: &[String]) -> Result<Input, ErrorBody> {
-    let (words, mut values, switches) =
-        parse_command_args(args, &["id", "review"], &["json", "focused"])?;
+    let (words, mut values, switches) = parse_command_args(
+        args,
+        &["id", "review", "revision"],
+        &["json", "focused", "preview", "explain-omissions"],
+    )?;
     if !words.is_empty() {
         return Err(ErrorBody::unsupported());
     }
     let task = values.remove("id").ok_or_else(ErrorBody::invalid_payload)?;
     let review = values.remove("review");
+    let view = super::briefing_view(&mut values, &switches);
     let mut payload = json!({"task_id": task});
-    if switches.contains("focused") || review.is_some() {
-        payload["focus"] = json!(review);
+    if switches.contains("focused") || review.is_some() || view.requested() {
+        payload["focus"] = json!({"review_id":review,"view":view});
     }
     Ok(Input::Value(payload))
 }

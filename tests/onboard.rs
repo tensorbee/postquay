@@ -3476,6 +3476,83 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
             .contains("Keep the synthetic role briefing.")
     );
     assert!(!packet.to_string().contains("Private unshared progress."));
+    let revision = packet["context_revision"].as_str().unwrap();
+    let counts = || {
+        server.open_db().query_row(
+        "SELECT (SELECT count(*) FROM messages),(SELECT count(*) FROM message_receipts),(SELECT count(*) FROM shared_task_events)",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+    ).unwrap()
+    };
+    let before = counts();
+    let preview = peer.agent(
+        &[
+            "brief",
+            "--task",
+            task,
+            "--preview",
+            "--revision",
+            revision,
+            "--explain-omissions",
+            "--format",
+            "json",
+        ],
+        "",
+    );
+    assert_eq!(preview["focused_briefing"], *packet);
+    assert_eq!(preview["revision_matches"], true);
+    assert_eq!(preview["omissions"], json!([]));
+    assert_eq!(preview, peer.memory_tool("postquay_brief", json!({
+        "focus":{"task_id":task,"view":{"preview":true,"revision":revision,"explain_omissions":true}},
+    })));
+    assert_eq!(counts(), before);
+    let markdown = text(&peer.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "brief",
+        "--task",
+        task,
+        "--preview",
+        "--revision",
+        revision,
+    ]));
+    assert!(markdown.contains(revision));
+    assert!(markdown.contains("Recover the published task."));
+    assert!(markdown.contains("task blocker report"));
+    let manage = |input| {
+        support::agent::local_operator(
+            lead.home.path(),
+            "task_operator_shared_manage",
+            context["context"]["binding"].as_str(),
+            input,
+        )
+    };
+    assert_eq!(
+        manage(json!({"task_id":task,"action":"archive"}))["data"]["archived"],
+        true
+    );
+    let retire = manage(json!({"task_id":task,"action":"preview"}));
+    let retired = manage(json!({
+        "task_id":task,"action":"retire","preview":retire["data"]["preview"],"confirm":"RETIRE",
+    }));
+    assert_eq!(retired["data"]["retired"], true, "{retired}");
+    let missing = |task: &str| {
+        let output = peer.run(&[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "brief",
+            "--task",
+            task,
+            "--preview",
+            "--explain-omissions",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(error_code(&output), "not_found");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].clone()
+    };
+    assert_eq!(missing(task), missing(&id()));
 
     assert_eq!(
         lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],

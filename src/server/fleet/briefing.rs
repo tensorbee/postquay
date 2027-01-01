@@ -358,7 +358,8 @@ pub(super) fn focused(
         selected.overflow("agent_review");
     }
     selected.add_task_events(supplementary, "agent_memory_shared");
-    let mut packet = selected.finish();
-    focused_briefing::observe(&mut packet, checkout, None);
-    Ok(json!({"focused_briefing": packet}))
+    let mut result = selected.finish();
+    focused_briefing::observe(&mut result["focused_briefing"], checkout, None);
+    focused_briefing::update_revision_match(&mut result);
+    Ok(result)
 }

@@ -43,7 +43,8 @@ impl Tool {
                 json!({"task_id": {"type": "string", "format": "uuid"},
                     "before": {"type": "integer", "minimum": 1},
                     "focused": {"type": "boolean"},
-                    "review_id": {"type": "string", "format": "uuid"}}),
+                    "review_id": {"type": "string", "format": "uuid"},
+                    "view": crate::focused_briefing::View::tool_schema()}),
                 json!(["task_id"]),
             ),
             Self::Shared => (

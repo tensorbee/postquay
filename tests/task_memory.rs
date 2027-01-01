@@ -441,11 +441,70 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
     );
     assert!(!packet.to_string().contains("Competing proposal"));
     assert!(packet.to_string().len() < 24 * 1024);
+    let revision = packet["context_revision"].as_str().unwrap();
+    let preview = |cwd: &Path, binding: &str| {
+        ok(agent::session_run_in(
+            home,
+            cwd,
+            binding,
+            &[
+                "agent",
+                "memory",
+                "resume",
+                "--task",
+                task,
+                "--preview",
+                "--revision",
+                revision,
+                "--explain-omissions",
+                "--json",
+            ],
+        ))
+    };
+    let db = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let counts = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM messages),(SELECT count(*) FROM task_events)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let before = counts();
+    let same = preview(&root, &first);
+    assert_eq!(same["preview"], true);
+    assert_eq!(same["revision_matches"], true);
+    assert_eq!(same["focused_briefing"], packet);
+    assert!(
+        same["omissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["reason"] == "packet_limit")
+    );
+    assert_eq!(counts(), before);
+    ok(write(
+        &root,
+        &first,
+        "append",
+        json!({
+            "operation_id":Uuid::new_v4().to_string(), "task_id":task,
+            "kind":"blocker", "text":"Repeat the changed fixture.",
+        }),
+    ));
+    let advanced = preview(&root, &first);
+    assert_eq!(advanced["revision_matches"], false);
+    assert_ne!(advanced["focused_briefing"]["context_revision"], revision);
     let guest = home.join("unrelated-task-reviewer");
     std::fs::create_dir(&guest).unwrap();
     let not_participant = agent::bind(home, &guest, "parallel", "guest");
     let unreviewed = focused(&guest, &not_participant);
     assert!(!unreviewed.to_string().contains(review_id));
+    assert!(
+        !preview(&guest, &not_participant)
+            .to_string()
+            .contains(review_id)
+    );
     error(
         agent::session_run_in(
             home,

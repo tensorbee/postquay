@@ -18,6 +18,32 @@ const TEXT_BYTES: usize = 1536;
 pub(crate) struct Focus {
     pub task_id: Option<String>,
     pub review_id: Option<String>,
+    #[serde(default)]
+    pub view: View,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct View {
+    #[serde(default)]
+    pub preview: bool,
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub explain_omissions: bool,
+}
+
+impl View {
+    pub fn tool_schema() -> Value {
+        json!({"type":"object","properties":{
+            "preview":{"type":"boolean"},
+            "revision":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+            "explain_omissions":{"type":"boolean"}
+        },"additionalProperties":false})
+    }
+
+    pub fn requested(&self) -> bool {
+        self.preview || self.revision.is_some() || self.explain_omissions
+    }
 }
 
 impl Focus {
@@ -26,20 +52,28 @@ impl Focus {
             .iter()
             .chain(&self.review_id)
             .all(|id| crate::server::is_uuid(id))
+            && self.view.revision.as_ref().is_none_or(|revision| {
+                revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
     }
 }
 
 pub(crate) struct Selection {
     packet: Value,
+    view: View,
+    omissions: Vec<Value>,
 }
 
 impl Selection {
     pub(crate) fn new(focus: &Focus, checkout: Value, source: Value) -> Self {
         Self {
             packet: json!({
-                "focus": focus, "checkout": checkout, "source": source,
+                "focus": {"task_id":focus.task_id, "review_id":focus.review_id},
+                "checkout": checkout, "source": source,
                 "items": [], "continue_with": [],
             }),
+            view: focus.view.clone(),
+            omissions: Vec::new(),
         }
     }
 
@@ -47,6 +81,13 @@ impl Selection {
         let list = self.packet["continue_with"].as_array_mut().expect("array");
         if !list.iter().any(|value| value == read) {
             list.push(json!(read));
+        }
+    }
+
+    fn omit(&mut self, id: &Value, kind: &Value, reason: &str) {
+        if self.view.explain_omissions && self.omissions.len() < LIMIT {
+            self.omissions
+                .push(json!({"source_id":id,"kind":kind,"reason":reason}));
         }
     }
 
@@ -63,6 +104,7 @@ impl Selection {
         let rows = self.packet["items"].as_array_mut().expect("array");
         if rows.len() == LIMIT || used + item.to_string().len() + 1024 > MAX_BYTES {
             self.overflow(continuation);
+            self.omit(&item["source_id"], &item["kind"], "packet_limit");
         } else {
             rows.push(item);
         }
@@ -107,6 +149,11 @@ impl Selection {
                     finding["state"].as_str(),
                     Some("open" | "awaiting_verification")
                 ) {
+                    self.omit(
+                        &finding["finding_id"],
+                        &json!("finding"),
+                        "finding_resolved",
+                    );
                     continue;
                 }
                 let details = &finding["details"];
@@ -125,7 +172,27 @@ impl Selection {
 
     pub(crate) fn finish(mut self) -> Value {
         refresh_revision(&mut self.packet);
-        self.packet
+        let mut result = json!({"focused_briefing":self.packet});
+        if self.view.preview {
+            result["preview"] = json!(true);
+        }
+        if self.view.explain_omissions {
+            result["omissions"] = json!(self.omissions);
+        }
+        if let Some(expected) = self.view.revision {
+            result["expected_revision"] = json!(expected);
+            update_revision_match(&mut result);
+        }
+        result
+    }
+}
+
+pub(crate) fn update_revision_match(data: &mut Value) {
+    if let Some(expected) = data.get("expected_revision").and_then(Value::as_str) {
+        let matches = data["focused_briefing"]["context_revision"]
+            .as_str()
+            .is_some_and(|revision| revision.eq_ignore_ascii_case(expected));
+        data["revision_matches"] = json!(matches);
     }
 }
 
@@ -247,10 +314,17 @@ pub(crate) fn local(
         .as_ref()
         .and_then(|value| value["state"].as_str())
         .unwrap_or("local_only");
+    let latest: Option<i64> = tx
+        .query_row(
+            "SELECT max(sequence) FROM task_events WHERE channel_id = ?1 AND task_id = ?2",
+            params![channel, task],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
     let mut selected = Selection::new(
         focus,
         Value::Null,
-        json!({"task_revision": revision, "scope":"local", "sync_state":sync_state}),
+        json!({"task_revision": revision, "scope":"local", "sync_state":sync_state, "task_sequence": latest}),
     );
     selected.add(json!({
         "kind":"goal", "reason":"selected_task_goal", "source_id":task, "title":title, "text":goal,
@@ -292,7 +366,7 @@ pub(crate) fn local(
         selected.overflow("review_list");
     }
     selected.add_task_events(supplement, "task_resume");
-    Ok(json!({"focused_briefing":selected.finish()}))
+    Ok(selected.finish())
 }
 
 #[cfg(test)]
@@ -311,7 +385,7 @@ mod tests {
                 "task_resume",
             );
         }
-        let packet = selection.finish();
+        let packet = &selection.finish()["focused_briefing"];
         let rows = packet["items"].as_array().unwrap();
         assert_eq!(rows[0]["text_truncated"], true);
         assert!(rows.len() < LIMIT);

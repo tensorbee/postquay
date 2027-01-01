@@ -378,6 +378,7 @@ enum Route {
         before: Option<i64>,
         focused: bool,
         review_id: Option<String>,
+        view: crate::focused_briefing::View,
     },
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
@@ -774,14 +775,16 @@ pub fn run(args: Vec<String>) -> ExitCode {
             before,
             focused,
             review_id,
+            view,
         } => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
             };
             let mut input = json!({"task_id": task_id, "before": before});
-            if focused || review_id.is_some() {
+            if focused || review_id.is_some() || view.requested() {
                 input["focused"] = json!(true);
                 input["review_id"] = json!(review_id);
+                input["view"] = json!(view);
             }
             let result = service::task_memory("memory_resume", session, input)
                 .map(|value| crate::task_checkout::annotate_response(value, false));
@@ -3776,15 +3779,22 @@ fn route_agent(args: &[String]) -> Route {
         Some("brief") => {
             return match parse_command_args(
                 &args[1..],
-                &["format", "task", "review"],
-                &["json", "focused"],
+                &["format", "task", "review", "revision"],
+                &["json", "focused", "preview", "explain-omissions"],
             ) {
                 Ok((words, mut flags, switches)) if words.is_empty() => {
                     let task_id = flags.remove("task");
                     let review_id = flags.remove("review");
-                    let focus =
-                        (task_id.is_some() || review_id.is_some() || switches.contains("focused"))
-                            .then_some(crate::focused_briefing::Focus { task_id, review_id });
+                    let view = briefing_view(&mut flags, &switches);
+                    let focus = (task_id.is_some()
+                        || review_id.is_some()
+                        || switches.contains("focused")
+                        || view.requested())
+                    .then_some(crate::focused_briefing::Focus {
+                        task_id,
+                        review_id,
+                        view,
+                    });
                     let markdown = match flags.remove("format").as_deref() {
                         Some("md") if !switches.contains("json") => true,
                         Some("json") => false,
@@ -4043,8 +4053,8 @@ fn route_agent(args: &[String]) -> Route {
         "memory" if args.get(1).is_some_and(|verb| verb == "resume") => {
             match parse_command_args(
                 &args[2..],
-                &["task", "before", "review"],
-                &["json", "focused"],
+                &["task", "before", "review", "revision"],
+                &["json", "focused", "preview", "explain-omissions"],
             ) {
                 Ok((positionals, mut values, switches)) if positionals.is_empty() => {
                     let Some(task) = values.remove("task") else {
@@ -4062,6 +4072,7 @@ fn route_agent(args: &[String]) -> Route {
                         before,
                         focused: switches.contains("focused"),
                         review_id: values.remove("review"),
+                        view: briefing_view(&mut values, &switches),
                     }
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
@@ -5868,9 +5879,26 @@ fn agent_brief(
     }
 }
 
+fn briefing_view(
+    flags: &mut HashMap<String, String>,
+    switches: &HashSet<String>,
+) -> crate::focused_briefing::View {
+    crate::focused_briefing::View {
+        preview: switches.contains("preview"),
+        revision: flags.remove("revision"),
+        explain_omissions: switches.contains("explain-omissions"),
+    }
+}
+
 fn briefing_markdown(data: &Value) -> String {
     if let Some(packet) = data.get("focused_briefing") {
-        let mut output = String::from("# Focused briefing\n");
+        let mut output = format!(
+            "# Focused briefing\n\nContext revision: {}\n",
+            shown(packet["context_revision"].as_str().unwrap_or_default())
+        );
+        if data["revision_matches"] == false {
+            output.push_str("\nThe briefing changed since the requested revision.\n");
+        }
         for row in packet["items"].as_array().into_iter().flatten() {
             let kind = shown(row["kind"].as_str().unwrap_or_default());
             let state = row["applicability"].as_str().map(shown).unwrap_or_default();
@@ -5878,10 +5906,20 @@ fn briefing_markdown(data: &Value) -> String {
                 .as_str()
                 .or_else(|| row["target"]["revision"]["head"].as_str())
                 .unwrap_or_default();
+            let source = shown(row["source_id"].as_str().unwrap_or_default());
+            let reason = shown(row["reason"].as_str().unwrap_or_default()).replace('_', " ");
             output.push_str(&format!(
-                "\n- {kind} {state} — {}",
+                "\n- {kind} {state} — {} (source {source}, {reason})",
                 shown(text).replace('\n', " ")
             ));
+        }
+        if let Some(omissions) = data["omissions"].as_array().filter(|rows| !rows.is_empty()) {
+            output.push_str("\n\n## Visible omissions");
+            for row in omissions {
+                let source = shown(row["source_id"].as_str().unwrap_or_default());
+                let reason = shown(row["reason"].as_str().unwrap_or_default()).replace('_', " ");
+                output.push_str(&format!("\n- {source} — {reason}"));
+            }
         }
         if let Some(steps) = packet["continue_with"]
             .as_array()
@@ -6732,7 +6770,7 @@ Project fleets:
                                 phrase or --yes. Operator-only.
   postquay task list [--after ID] [--json]
   postquay task show --id ID [--json]
-  postquay task resume --id ID [--focused] [--review ID] [--json]
+  postquay task resume --id ID [--focused] [--review ID] [--preview] [--revision HASH] [--explain-omissions] [--json]
                                 Read the task and inspect this checkout.
   postquay task create --stdin [--json]
                                 Read title, goal and operation_id as JSON.
@@ -7213,7 +7251,8 @@ Project fleets:
   postquay agent checklist add --stdin --json
   postquay agent checklist done ITEM_ID --stdin --json
   postquay agent checklist list [--all] [--after SEQ] --json
-  postquay agent brief [--focused] [--task ID] [--review ID] [--format md|json]
+  postquay agent brief [--focused] [--task ID] [--review ID] [--preview]
+                      [--revision HASH] [--explain-omissions] [--format md|json]
   postquay agent handoff --note TEXT [--operation-id UUID] --json
   postquay agent lock list --json
   postquay agent lock acquire KEY --json
@@ -7356,7 +7395,8 @@ Project fleets:
   postquay agent memory create --stdin --json
   postquay agent memory append --stdin --json
   postquay agent memory list [--after ID] --json
-  postquay agent memory resume --task ID [--before SEQUENCE] [--focused] [--review ID] --json
+  postquay agent memory resume --task ID [--before SEQUENCE] [--focused] [--review ID]
+                              [--preview] [--revision HASH] [--explain-omissions] --json
   postquay agent review list [--after ID] --json
   postquay agent review block --stdin --json
   postquay agent review request --stdin --json

@@ -11543,13 +11543,15 @@ fn dispatch_async(
                             #[serde(default)]
                             focused: bool,
                             review_id: Option<String>,
+                            #[serde(default)]
+                            view: crate::focused_briefing::View,
                         }
                         let resume: Resume =
                             serde_json::from_value(input).map_err(|_| invalid_payload())?;
                         if resume.before.is_some_and(|sequence| sequence <= 0) {
                             return Err(invalid_payload());
                         }
-                        if resume.focused || resume.review_id.is_some() {
+                        if resume.focused || resume.review_id.is_some() || resume.view.requested() {
                             if resume.before.is_some() {
                                 return Err(invalid_payload());
                             }
@@ -11560,6 +11562,7 @@ fn dispatch_async(
                                 &crate::focused_briefing::Focus {
                                     task_id: Some(resume.task_id),
                                     review_id: resume.review_id,
+                                    view: resume.view,
                                 },
                                 grant.allows("review_read"),
                             )
@@ -11745,16 +11748,18 @@ fn dispatch_async(
                         reject_fields(&input, &["task_id", "focus"])?;
                         let task = field(&input, "task_id")?;
                         if let Some(review) = input.get("focus") {
-                            let review_id: Option<String> = serde_json::from_value(review.clone())
-                                .map_err(|_| invalid_payload())?;
+                            let mut focus: crate::focused_briefing::Focus =
+                                serde_json::from_value(review.clone())
+                                    .map_err(|_| invalid_payload())?;
+                            if focus.task_id.is_some() {
+                                return Err(invalid_payload());
+                            }
+                            focus.task_id = Some(task.to_owned());
                             crate::focused_briefing::local(
                                 journal.connection(),
                                 &context.channel_id,
                                 &context.agent_id,
-                                &crate::focused_briefing::Focus {
-                                    task_id: Some(task.to_owned()),
-                                    review_id,
-                                },
+                                &focus,
                                 true,
                             )
                         } else {
