@@ -4894,6 +4894,82 @@ fn cockpit_delivery_wakes_the_waiting_role() {
         thread["messages"][0]["body"],
         "Synthetic build checkpoint is open."
     );
+
+    let post = |action: &str, data: Value| {
+        agent
+            .post(&format!("{origin}/web/api/fleet/cockpit-fleet/{action}"))
+            .set("origin", &origin)
+            .set("cookie", &cookies.join("; "))
+            .set("x-postquay-csrf", csrf)
+            .send_json(data)
+            .map_err(Box::new)
+    };
+    let instruction = serde_json::json!({
+        "operation_id":uuid::Uuid::new_v4().to_string(),
+        "destination":{"kind":"roles","names":["build"]},
+        "subject":"Fixture instruction","body":"Keep synthetic changes on hold.",
+    });
+    let count = || {
+        server
+            .open_db()
+            .query_row("SELECT count(*) FROM messages", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let original = count();
+    let preview = || -> Value {
+        post("instruction-preview", instruction.clone())
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    let proof = preview();
+    assert_eq!(proof["project"], "cockpit-fleet");
+    assert_eq!(proof["audience"], serde_json::json!(["build"]));
+    assert_eq!(proof["body"], instruction["body"]);
+    assert_eq!(count(), original);
+    let confirmation = |request: &Value, proof: &Value| serde_json::json!({"request":request,"confirmation":proof["confirmation"]});
+    let mut modified = instruction.clone();
+    modified["body"] = serde_json::json!("The audience did not approve this text.");
+    assert!(post("instruction-confirm", confirmation(&modified, &proof)).is_err());
+    let teammate = Computer::new();
+    text(&teammate.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    let new_account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&workstation.run(&["project", "grant", "cockpit-fleet", &new_account]));
+    assert!(post("instruction-confirm", confirmation(&instruction, &proof)).is_err());
+    assert_eq!(count(), original);
+    let proof = preview();
+    server
+        .open_db()
+        .execute(
+            "UPDATE role_leases SET lease_epoch = lease_epoch + 1 WHERE role_name = 'build'",
+            [],
+        )
+        .unwrap();
+    assert!(post("instruction-confirm", confirmation(&instruction, &proof)).is_err());
+    assert_eq!(count(), original);
+    let input = confirmation(&instruction, &preview());
+    let receipt: Value = post("instruction-confirm", input.clone())
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(receipt["audience"], serde_json::json!(["build"]));
+    assert_eq!(count(), original + 1);
+    let repeated: Value = post("instruction-confirm", input)
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(repeated["message_ids"], receipt["message_ids"]);
+    assert_eq!(repeated["replayed"], true);
+    assert_eq!(count(), original + 1);
 }
 
 fn wait_for_fixture(mut condition: impl FnMut() -> bool) {

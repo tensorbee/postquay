@@ -133,6 +133,14 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/fleet/{project}", get(fleet_project))
         .route("/web/api/fleet/{project}/search", get(fleet_search))
         .route("/web/api/fleet/{project}/promote", post(fleet_promote))
+        .route(
+            "/web/api/fleet/{project}/instruction-preview",
+            post(instruction_preview),
+        )
+        .route(
+            "/web/api/fleet/{project}/instruction-confirm",
+            post(instruction_confirm),
+        )
         .route("/web/api/fleet/{project}/send", post(fleet_send))
         .route(
             "/web/api/fleet/{project}/conversation",
@@ -1745,6 +1753,56 @@ async fn conversation_send(
     .await)
 }
 
+async fn instruction_preview(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<fleet_cockpit::Send>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    let now = state.clock().now();
+    let key = state.instruction_key();
+    let preview = runtime(&state)?
+        .read(move |connection| {
+            fleet_cockpit::instruction_preview(connection, &context, &project, request, &key, now)
+        })
+        .await?;
+    Ok(json_reply(preview))
+}
+
+async fn instruction_confirm(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<fleet_cockpit::ConfirmInstruction>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    let key = state.instruction_key();
+    let org = context.org.org_id.clone();
+    let hints = state.stream();
+    Ok(write(
+        &state,
+        move |connection, now| {
+            fleet_cockpit::instruction_confirm(connection, &context, &project, request, &key, now)
+        },
+        move |value| publish_fleet_delivery(&hints, &org, value),
+    )
+    .await)
+}
+
+fn publish_fleet_delivery(hints: &stream::StreamHub, org: &str, value: Value) -> Response {
+    if value["replayed"] == false
+        && let (Some(channel), Some(seq), Some(generation)) = (
+            value["channel_id"].as_str(),
+            value["seq"].as_i64(),
+            value["generation"].as_i64(),
+        )
+    {
+        hints.publish_hint(org, channel, seq, generation);
+    }
+    json_reply(value)
+}
+
 async fn fleet_send(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -1757,18 +1815,7 @@ async fn fleet_send(
     Ok(write(
         &state,
         move |connection, now| fleet_cockpit::send(connection, &context, &project, request, now),
-        move |value| {
-            if value["replayed"] == false
-                && let (Some(channel), Some(seq), Some(generation)) = (
-                    value["channel_id"].as_str(),
-                    value["seq"].as_i64(),
-                    value["generation"].as_i64(),
-                )
-            {
-                hints.publish_hint(&org, channel, seq, generation);
-            }
-            json_reply(value)
-        },
+        move |value| publish_fleet_delivery(&hints, &org, value),
     )
     .await)
 }

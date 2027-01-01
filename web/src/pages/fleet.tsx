@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
+import { ProjectInstruction } from '@/components/project-instruction'
 import { CoordinatorChat } from '@/components/coordinator-chat'
 import { Copy } from '@/components/copy'
 import { Link } from '@/components/link'
@@ -125,7 +126,7 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
         </div>
         {data.roles.length === 0 ? <p>No roles registered.</p> : null}
       </section>
-      {me.can_change && data.can_send ? <DirectSend path={path} roles={data.roles} topics={data.topics} /> : null}
+      {me.can_change && data.can_send ? <ProjectInstruction path={path} roles={data.roles} /> : null}
       <section aria-label="Approvals" className="grid gap-3">
         <h2 className="font-semibold">Approvals</h2>
         {data.approvals.length ? <ul className="grid gap-2">
@@ -174,55 +175,6 @@ function RoleCard({ role }: { role: Role }) {
       </dl>
       {role.resume_command ? <Copy value={stripBidi(role.resume_command)} label={`Copy resume command for ${stripBidi(role.role)}`} /> : null}
     </article>
-  )
-}
-
-function DirectSend({ path, roles, topics }: { path: string; roles: Role[]; topics: string[] }) {
-  const [destination, setDestination] = useState('')
-  const [subject, setSubject] = useState('')
-  const [body, setBody] = useState('')
-  const [sent, setSent] = useState<number>()
-  const retry = useRef<{ payload: string; id: string } | undefined>(undefined)
-  const { busy, error, run } = useAction()
-  return (
-    <section aria-label="Direct send" className="grid gap-3 rounded-control border border-edge bg-white p-4">
-      <h2 className="font-semibold">Direct send</h2>
-      <form className="grid min-w-0 max-w-xl gap-3" onSubmit={(event) => {
-        event.preventDefault()
-        setSent(undefined)
-        void run(async () => {
-          if (hasGuardedContent(subject) || hasGuardedContent(body)) {
-            throw new Error('The message contains content refused by the pre-send policy.')
-          }
-          const [kind, name] = destination.split(':', 2)
-          const message = { destination: name ? { kind, name } : { kind }, subject, body }
-          const payload = JSON.stringify(message)
-          if (retry.current?.payload !== payload) retry.current = { payload, id: crypto.randomUUID() }
-          const answer = await api<{ sent: number }>('POST', `${path}/send`, { ...message, operation_id: retry.current.id })
-          retry.current = undefined
-          setSent(answer.sent)
-          setBody('')
-        })
-      }}>
-        <label className="grid gap-2">Destination
-          <select required value={destination} onChange={(event) => setDestination(event.target.value)}
-            className="rounded-control border border-edge bg-white p-2">
-            <option value="">Choose a destination</option>
-            {roles.map((role) => <option key={role.role} value={`role:${role.role}`}>{stripBidi(role.role)}</option>)}
-            {topics.map((topic) => <option key={topic} value={`topic:${topic}`}>#{stripBidi(topic)}</option>)}
-            <option value="broadcast">All roles</option>
-          </select>
-        </label>
-        <Field label="Subject" maxLength={512} value={subject} onChange={(event) => setSubject(event.target.value)} />
-        <label className="grid gap-2">Message
-          <textarea required rows={4} maxLength={65536}
-            className="rounded-control border border-edge p-2" value={body} onChange={(event) => setBody(event.target.value)} />
-        </label>
-        <Problem>{error}</Problem>
-        {sent !== undefined ? <p role="status">Sent to {sent} {sent === 1 ? 'mailbox' : 'mailboxes'}.</p> : null}
-        <Button className="justify-self-start" disabled={busy} type="submit">Send</Button>
-      </form>
-    </section>
   )
 }
 

@@ -1764,7 +1764,13 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   answers['GET /fleet'] = () => ({ projects: ['fixture'] })
   answers['GET /fleet/fixture'] = () => project
   answers['POST /fleet/fixture/promote'] = () => ({})
-  answers['POST /fleet/fixture/send'] = () => ({ sent: 1 })
+  answers['POST /fleet/fixture/instruction-preview'] = () => ({
+    project: 'fixture', audience: ['build'], mailboxes: 1, scope: {kind:'roles',names:['build']},
+    subject: '', body: 'Synthetic reminder', confirmation: { proof: 'synthetic-preview', expires_at: 30 },
+  })
+  answers['POST /fleet/fixture/instruction-confirm'] = () => ({
+    project: 'fixture', audience: ['build'], sent: 1, message_ids: ['receipt-1'],
+  })
   answers['GET /fleet/fixture/search'] = () => ({ hits: [{kind:'message', id:'m1', title:'Fixture thread', snippet:'The fixture was found.', channel_id:'c1'}] })
   render(<Fleet me={me} />)
   await screen.findByText('fixture-host')
@@ -1777,17 +1783,26 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   await waitFor(() => expect(asked).toContain('POST /fleet/fixture/promote'))
   expect(JSON.parse(sent[0]!)).toEqual({ role: 'build', expected_revision: 2 })
 
-  fireEvent.change(screen.getByLabelText('Destination'), { target: { value: 'role:build' } })
-  const body = screen.getByLabelText('Message')
+  fireEvent.click(screen.getByRole('checkbox', { name: 'build' }))
+  const body = screen.getByLabelText('Instruction message')
   fireEvent.change(body, { target: { value: `AKIA${'T'.repeat(16)}` } })
-  press('Send')
-  await screen.findByText('The message contains content refused by the pre-send policy.')
-  expect(asked).not.toContain('POST /fleet/fixture/send')
+  press('Preview instruction')
+  await screen.findByText('Remove sensitive content before previewing.')
+  expect(asked).not.toContain('POST /fleet/fixture/instruction-preview')
   fireEvent.change(body, { target: { value: 'Synthetic reminder' } })
-  press('Send')
-  await screen.findByText('Sent to 1 mailbox.')
+  press('Preview instruction')
+  expect(await screen.findByText('Audience (1 mailbox) · build')).toBeTruthy()
+  expect(asked).not.toContain('POST /fleet/fixture/instruction-confirm')
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Review the instruction' }))
+  press('Back to edit')
+  expect(asked).not.toContain('POST /fleet/fixture/instruction-confirm')
+  press('Preview instruction')
+  await screen.findByText('Audience (1 mailbox) · build')
+  press('Confirm and send')
+  await screen.findByText('Sent to 1 mailbox · build')
   expect(JSON.parse(sent.at(-1)!)).toMatchObject({
-    destination: { kind: 'role', name: 'build' }, body: 'Synthetic reminder',
+    request: { destination: { kind: 'roles', names: ['build'] }, body: 'Synthetic reminder' },
+    confirmation: { proof: 'synthetic-preview' },
   })
   fireEvent.change(screen.getByRole('textbox', { name: 'Search fleet history' }), { target: { value: 'fixture' } })
   press('Search')
@@ -1797,7 +1812,7 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   render(<Fleet me={{ ...me, can_change: false }} />)
   await screen.findByText('fixture-host')
   expect(screen.queryByRole('button', { name: 'Promote build' })).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Preview instruction' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Search' })).toBeTruthy()
 })
 

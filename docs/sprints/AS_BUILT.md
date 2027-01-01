@@ -109,3 +109,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S22 · [F-105 Guided first message and setup diagnostics](as-built/S22/F-105.md) · 2027-01-01
 - S22 · [F-106 Durable coordinator conversation and handover](as-built/S22/F-106.md) · 2027-01-01
 - S22 · [F-107 Chat with coordinator and request project status](as-built/S22/F-107.md) · 2027-01-01
+- S22 · [F-108 Preview and send project instructions](as-built/S22/F-108.md) · 2027-01-01

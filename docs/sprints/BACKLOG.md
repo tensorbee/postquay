@@ -113,7 +113,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-105 | Guided first message and setup diagnostics | S22 | M | done | - | F-085, F-088 |
 | F-106 | Durable coordinator conversation and handover | S22 | L | done | - | F-087, F-089, F-098 |
 | F-107 | Chat with coordinator and request project status | S22 | M | done | - | F-106 |
-| F-108 | Preview and send project instructions | S22 | M | pending | - | F-106, F-107 |
+| F-108 | Preview and send project instructions | S22 | M | done | - | F-106, F-107 |
 | F-110 | Route fleet agent communication through the coordinator | S22 | L | pending | - | F-087, F-088, F-106 |
 | F-109 | First-run and coordinator conversation pilot | S22 | M | pending | - | F-104, F-105, F-107, F-108, F-110 |
 | F-111 | Expert UX audit and usability baseline | S23 | M | pending | - | F-104, F-109 |
