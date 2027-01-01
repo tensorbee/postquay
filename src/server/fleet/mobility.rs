@@ -86,6 +86,10 @@ pub(crate) enum Operation {
         #[serde(default)]
         standby: bool,
     },
+    PromoteDeputy {
+        role: String,
+        expected_revision: i64,
+    },
     Promote {
         role: String,
         expected_revision: i64,
@@ -368,6 +372,93 @@ pub(super) fn observed_fleet(
     Ok(view)
 }
 
+pub(crate) fn cockpit_snapshot(
+    connection: &Connection,
+    context: &AuthContext,
+    project: &str,
+    now: SystemTime,
+) -> Result<Value, AuthError> {
+    let tx = db(connection.unchecked_transaction())?;
+    require_active_member(&tx, context)?;
+    let (id, admin) = project_access(&tx, context, project)?;
+    let can_manage = admin && context.org.kind == crate::server::context::OrgKind::Human;
+    let current = coordinator(&tx, &id)?;
+    let ttl = current
+        .as_ref()
+        .map_or(HEARTBEAT_SECONDS, |value| value.ttl);
+    let mut view = fleet(&tx, context, project)?;
+    activity::annotate_jobs(&tx, &id, &mut view, now, ttl)?;
+    let default_channel = view["default_channel"]["channel_id"]
+        .as_str()
+        .ok_or(AuthError::NotFound)?;
+    let membership =
+        crate::server::membership::channel_membership(&tx, default_channel, &context.account_id)?
+            .is_some_and(|row| row.state == "active");
+    let decisions = if membership {
+        crate::server::decisions::briefing(&tx, context, &id, default_channel)?
+    } else {
+        json!({"project":[],"channel":[]})
+    };
+    let approvals = if can_manage {
+        crate::server::action_approvals::pending(
+            &tx,
+            &context.org.org_id,
+            &context.account_id,
+            &id,
+            now,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut deputy_query =
+        db(tx.prepare("SELECT role_name FROM fleet_deputies WHERE project_id = ?1 ORDER BY rank"))?;
+    let deputies = db(deputy_query.query_map([&id], |row| row.get::<_, String>(0)))?;
+    let deputies = db(deputies.collect::<rusqlite::Result<Vec<_>>>())?;
+    let mut topic_query =
+        db(tx.prepare("SELECT name FROM fleet_topics WHERE project_id = ?1 ORDER BY name"))?;
+    let topics = db(topic_query.query_map([&id], |row| row.get::<_, String>(0)))?;
+    let topics = db(topics.collect::<rusqlite::Result<Vec<_>>>())?;
+    for role in view["roles"].as_array_mut().ok_or(AuthError::Internal)? {
+        role.as_object_mut()
+            .ok_or(AuthError::Internal)?
+            .remove("worktree_path");
+    }
+    view["can_manage"] = json!(can_manage);
+    view["can_send"] = json!(can_manage && membership);
+    view["coordinator"] = current
+        .as_ref()
+        .map(Coordinator::json)
+        .unwrap_or(Value::Null);
+    view["deputies"] = json!(deputies);
+    view["topics"] = json!(topics);
+    view["decisions"] = decisions;
+    view["approvals"] = json!(approvals);
+    view["locks"] = list_locks(&tx, &id, now, ttl)?["locks"].take();
+    Ok(view)
+}
+
+pub(crate) fn promote_deputy(
+    connection: &mut Connection,
+    context: &AuthContext,
+    project: &str,
+    role: String,
+    expected_revision: i64,
+    now: SystemTime,
+    restore: Uuid,
+) -> Result<Value, AuthError> {
+    run(
+        connection,
+        context,
+        project,
+        Operation::PromoteDeputy {
+            role,
+            expected_revision,
+        },
+        now,
+        restore,
+    )
+}
+
 pub(crate) fn validate_fence(
     tx: &Transaction<'_>,
     context: &AuthContext,
@@ -536,7 +627,13 @@ fn candidate_message(
          WHERE l.project_id = ?1 AND l.role_name = ?2 AND c.state = 'open'
            AND r.seq > l.acknowledged_seq AND r.seq >= l.visible_from_seq
            AND (?3 IS NULL OR r.seq = ?3) AND r.seq > ?4
-           AND m.sender_agent_id <> l.mailbox_agent_id
+           AND EXISTS (
+               SELECT 1 FROM events e WHERE e.channel_id = r.channel_id AND e.seq = r.seq
+                 AND ((json_extract(e.payload, '$.server_delivery') IS NULL
+                       AND m.sender_agent_id <> l.mailbox_agent_id)
+                      OR EXISTS (SELECT 1 FROM json_each(e.payload, '$.server_roles')
+                                 WHERE value = l.role_name))
+           )
            AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id = l.mailbox_agent_id)
            AND NOT EXISTS(SELECT 1 FROM message_retirements retired
                           WHERE retired.channel_id = m.channel_id AND retired.message_id = m.message_id)
@@ -1103,6 +1200,22 @@ pub(super) fn run(
                 },
                 now,
             )?
+        }
+        Operation::PromoteDeputy {
+            role,
+            expected_revision,
+        } => {
+            require_admin()?;
+            let deputy: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fleet_deputies WHERE project_id = ?1 AND role_name = ?2)",
+                params![id, role],
+                |row| row.get(0),
+            ))?;
+            let coordinator = current
+                .as_ref()
+                .filter(|coordinator| coordinator.status == "offline" && deputy)
+                .ok_or(AuthError::CoordinatorSuperseded)?;
+            promote(&tx, id, &role, expected_revision, coordinator, false, now)?
         }
         Operation::Promote {
             role,

@@ -132,6 +132,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/", get(page))
         .route("/{page}", get(page_or_not_found))
         .route("/channels/{channel}", get(page))
+        .route("/fleet", get(page))
+        .route("/fleet/{project}", get(page))
         .route("/approve/{approval}", get(page))
         .route("/action-approval/{approval}", get(page))
         .route("/join/{code}", get(join))

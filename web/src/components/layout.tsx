@@ -33,6 +33,11 @@ const places = [
     matches: (path: string) => path === '/' || path.startsWith('/channels'),
   },
   {
+    href: '/fleet',
+    label: 'Fleet',
+    matches: (path: string) => path === '/fleet' || path.startsWith('/fleet/'),
+  },
+  {
     href: '/people',
     label: 'People',
     matches: (path: string) => path === '/people',

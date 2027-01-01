@@ -4035,3 +4035,98 @@ fn human_action_approval_wakes_the_waiting_role_with_a_signed_decision() {
     ).unwrap();
     assert_eq!(event_count, 1);
 }
+
+#[test]
+fn cockpit_delivery_wakes_the_waiting_role() {
+    if !inside_disposable_keyring("cockpit_delivery_wakes_the_waiting_role") {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let server = server.restart();
+    let agent = support::server::agent();
+    let response = agent
+        .post(&format!("{origin}/web/api/join/password"))
+        .set("origin", &origin)
+        .send_json(serde_json::json!({
+            "code":support::server::invite(server.address, "sam", None),
+            "password":"synthetic violet bridge password",
+        }))
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    let cookies = response
+        .all("set-cookie")
+        .into_iter()
+        .map(|line| line.split(';').next().unwrap())
+        .collect::<Vec<_>>();
+    let csrf = cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix("postquay-csrf="))
+        .unwrap();
+
+    let workstation = Computer::new();
+    text(&workstation.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&workstation.run(&["project", "create", "cockpit-fleet", "--agent", "build"]));
+    text(&workstation.run(&[
+        "here",
+        "--project",
+        "cockpit-fleet",
+        "--role",
+        "build",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let mut waiter = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "wait",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .current_dir(workstation.folder.path())
+        .env("POSTQUAY_HOME", workstation.home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(waiter.try_wait().unwrap().is_none());
+    let sent: Value = agent
+        .post(&format!("{origin}/web/api/fleet/cockpit-fleet/send"))
+        .set("origin", &origin)
+        .set("cookie", &cookies.join("; "))
+        .set("x-postquay-csrf", csrf)
+        .send_json(serde_json::json!({
+            "operation_id":uuid::Uuid::new_v4().to_string(),
+            "destination":{"kind":"role","name":"build"},
+            "subject":"Fixture checkpoint",
+            "body":"Synthetic build checkpoint is open.",
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(sent["sent"], 1, "{sent}");
+    let wake = waiter.wait_with_output().unwrap();
+    assert_eq!(wake.status.code(), Some(10), "{wake:?}");
+    let notice: Value = serde_json::from_slice(&wake.stdout).unwrap();
+    assert_eq!(
+        notice["data"]["item"]["message_id"], sent["message_ids"][0],
+        "{notice}"
+    );
+    let thread = workstation.agent(&["thread", sent["message_ids"][0].as_str().unwrap()], "");
+    assert_eq!(
+        thread["messages"][0]["body"],
+        "Synthetic build checkpoint is open."
+    );
+}

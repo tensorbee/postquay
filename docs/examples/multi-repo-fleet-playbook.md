@@ -263,6 +263,8 @@ postquay agent brief
    - **Promote deputy (`int`):** Operator clicks **Promote Deputy** in the Web App (or runs `postquay coordinator grant int --project clinical-imaging`), giving `int` a new fenced `coordinator_revision`.
    - **Orphaned locks:** Any branch hold (for example `acme-app:main HELD`) held by the offline coordinator shows `holder_offline` in the Web App and `postquay lock list`; the replacement coordinator clears it only after verifying worktree state via `postquay lock reclaim --force --reason "..."`.
 
+Open **Fleet** in the Web App and select the project to see coordinator health, active jobs, role resume commands, pending approvals, pinned decisions, locks and history search. With an operator credential, use **Direct send** to reach a single role, topic subscribers or every role. A status stays in the recipient's mailbox while the workstation is offline. The receiver resumes work with its local `postquay agent wait` and follows the resulting thread.
+
 ### Drill D — Phased Cutover from `~/Desktop/comms-*` Shared Folders
 
 1. **Inventory (read-only, available today):** Run `postquay legacy inventory` against synthetic/exported folder structure first to confirm layout compatibility without mutating the SMB share.

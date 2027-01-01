@@ -27,6 +27,7 @@ pub mod error;
 pub mod events;
 mod fleet;
 pub(crate) mod fleet_audit;
+mod fleet_cockpit;
 pub mod fs;
 pub mod http;
 pub(crate) mod init;

@@ -478,6 +478,8 @@ postquay channel start NAME --profile PROFILE
 postquay channel stop NAME --profile PROFILE
 postquay roster --channel NAME --profile PROFILE --json</pre>
 <p>Use <code>postquay web</code> to open a shared channel and view its messages, shared tasks and review queue. An administrator can preview lifecycle or retention changes under <strong>Channel lifecycle and retention</strong>. Check the counts and expiry before copying the confirmation phrase. If asked for approval, open the approval link, approve with your password or passkey and return to confirm the same operation. Run a fresh preview after expiry or a stale-preview error.</p>
+<p>For a multi-repo project, open <strong>Fleet</strong> and select the project. Role cards show the repository, branch, machine, harness and active job progress. Copy a resume command to run it on the workstation. The cockpit also shows pending approvals, pinned decisions, allocation locks and project search.</p>
+<p>Sign in with an operator credential to send a status to a role, topic subscribers or every role. Delivery uses the role’s durable mailbox and pre-send policy. If the coordinator goes offline, select an available configured deputy to promote. The server checks the current revision before granting the role.</p>
 <pre class="cmd">postquay self update --check
 postquay self rollback --check --json
 postquay wake status --channel NAME --json</pre>
@@ -1023,7 +1025,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 and Apple Silicon macOS (2026-12-31) are passed by local tests. Linux arm64, Intel macOS, <code>macos-native</code> CI, reboot login and remote HTTPS server tests remain pending. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>Check the current versions against the migration gate (server schema 48 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
+<p>Check the current versions against the migration gate (server schema 49 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
 </section>
 
 <section id="revision-reviews">

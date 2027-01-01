@@ -101,3 +101,4 @@ Generated from done stories and completion records.
 | F-095 | Touched-file sync registry and overlap warnings | S19 | M | not measured | 2027-01-01 |
 | F-096 | Searchable audit trail and Markdown export | S19 | M | not measured | 2027-01-01 |
 | F-097 | Generic human-in-the-loop action approval gates | S20 | L | not measured | 2027-01-01 |
+| F-098 | Web fleet cockpit and operator direct-send | S20 | L | not measured | 2027-01-01 |

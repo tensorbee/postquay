@@ -385,6 +385,28 @@ pub(crate) fn decide(
     read_decision(tx, &request.request_id)?.ok_or(AuthError::Internal)
 }
 
+pub(super) fn pending(
+    tx: &Transaction<'_>,
+    org: &str,
+    operator: &str,
+    project: &str,
+    now: SystemTime,
+) -> Result<Vec<Request>, AuthError> {
+    let mut query = db(tx.prepare(
+        "SELECT r.request_id FROM fleet_action_requests r
+         JOIN channels c ON c.channel_id = r.channel_id AND c.state = 'open' AND c.org_id = ?1
+         JOIN channel_memberships m ON m.channel_id = c.channel_id AND m.account_id = ?2 AND m.state = 'active'
+         LEFT JOIN fleet_action_decisions d ON d.request_id = r.request_id
+         WHERE r.project_id = ?3 AND r.expires_at > ?4 AND d.request_id IS NULL
+         ORDER BY r.requested_at, r.request_id LIMIT 50",
+    ))?;
+    let rows = db(query.query_map(
+        params![org, operator, project, events::rfc3339_utc(now)],
+        |row| row.get::<_, String>(0),
+    ))?;
+    rows.map(|row| required(tx, &db(row)?)).collect()
+}
+
 pub(super) fn next(
     tx: &Transaction<'_>,
     context: &AuthContext,

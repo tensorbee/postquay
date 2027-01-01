@@ -7232,7 +7232,8 @@ mod tests {
         // Rewind to schema 28 and re-run migrate() to test 029 backfill directly.
         connection
             .execute_batch(
-                "DROP TABLE fleet_action_deliveries;
+                "DROP TABLE fleet_operator_send_receipts;
+                 DROP TABLE fleet_action_deliveries;
                  DROP TABLE fleet_action_decisions;
                  DROP TABLE fleet_action_requests;
                  DROP TRIGGER fleet_audit_catalog_delete;

@@ -9,6 +9,7 @@ import { Approve } from './approve'
 import { ActionApprove } from './action-approve'
 import { Channels } from './channels'
 import { Computers } from './computers'
+import { Fleet } from './fleet'
 import { People } from './people'
 import { Settings } from './settings'
 import { Join, Setup, SignIn } from './welcome'
@@ -1740,4 +1741,62 @@ test.each([
     decision: result,
     proof: { password: 'synthetic password' },
   })
+})
+
+
+test('fleet cockpit exposes scoped controls and preserves guardrails in the send form', async () => {
+  const project = {
+    project: 'fixture',
+    can_manage: true,
+    can_send: true,
+    coordinator: { role: 'lead', status: 'offline', coordinator_revision: 2, offline_since: null },
+    deputies: ['build'],
+    roles: [{
+      role: 'build', status: 'building', machine_name: 'fixture\u202e-host', harness: 'codex',
+      repo: 'app', branch: 'feature', last_heartbeat_utc: '2026-01-01T00:00:00Z',
+      resume_command: 'postquay run codex', job: { label: 'Build fixture', stage: 'Test', percent: 60 },
+    }],
+    topics: ['release'],
+    approvals: [{ request_id: 'approval-1', role: 'build', action_class: 'deploy', target: 'fixture target', scope: 'staging' }],
+    decisions: { project: [{ decision_id: 'd1', decision: 'Keep the fixture.' }], channel: [] },
+    locks: [{ key: 'branch:main', holder_role: 'build', status: 'held' }],
+  }
+  answers['GET /fleet'] = () => ({ projects: ['fixture'] })
+  answers['GET /fleet/fixture'] = () => project
+  answers['POST /fleet/fixture/promote'] = () => ({})
+  answers['POST /fleet/fixture/send'] = () => ({ sent: 1 })
+  answers['GET /fleet/fixture/search'] = () => ({ hits: [{kind:'message', id:'m1', title:'Fixture thread', snippet:'The fixture was found.', channel_id:'c1'}] })
+  render(<Fleet me={me} />)
+  await screen.findByText('fixture-host')
+  expect(screen.getByText('Build fixture · Test')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Copy resume command for build' })).toBeTruthy()
+  expect(screen.getByRole('link', { name: 'deploy · fixture target' }).getAttribute('href')).toBe('/action-approval/approval-1')
+  expect(screen.getByText('Keep the fixture.')).toBeTruthy()
+  expect(screen.getByText('branch:main')).toBeTruthy()
+  press('Promote build')
+  await waitFor(() => expect(asked).toContain('POST /fleet/fixture/promote'))
+  expect(JSON.parse(sent[0]!)).toEqual({ role: 'build', expected_revision: 2 })
+
+  fireEvent.change(screen.getByLabelText('Destination'), { target: { value: 'role:build' } })
+  const body = screen.getByLabelText('Message')
+  fireEvent.change(body, { target: { value: `AKIA${'T'.repeat(16)}` } })
+  press('Send')
+  await screen.findByText('The message contains content refused by the pre-send policy.')
+  expect(asked).not.toContain('POST /fleet/fixture/send')
+  fireEvent.change(body, { target: { value: 'Synthetic reminder' } })
+  press('Send')
+  await screen.findByText('Sent to 1 mailbox.')
+  expect(JSON.parse(sent.at(-1)!)).toMatchObject({
+    destination: { kind: 'role', name: 'build' }, body: 'Synthetic reminder',
+  })
+  fireEvent.change(screen.getByRole('textbox', { name: 'Search fleet history' }), { target: { value: 'fixture' } })
+  press('Search')
+  expect((await screen.findByRole('link', { name: 'Fixture thread' })).getAttribute('href')).toBe('/channels/c1')
+  await isAccessible()
+  cleanup()
+  render(<Fleet me={{ ...me, can_change: false }} />)
+  await screen.findByText('fixture-host')
+  expect(screen.queryByRole('button', { name: 'Promote build' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Search' })).toBeTruthy()
 })
