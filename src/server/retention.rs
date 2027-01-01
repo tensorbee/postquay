@@ -5222,6 +5222,17 @@ pub fn policy_run_with_prepared(
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(PolicyRunOutcome::Skipped);
     }
+    let coordinator_requests = super::coordinator_conversation::retire_completed(
+        &transaction,
+        channel_id,
+        &cutoff,
+        &now_text,
+        policy
+            .max_batch_threads
+            .saturating_sub(result.counts.threads),
+        (policy.max_batch_bytes as u64).saturating_sub(result.counts.bytes),
+    )?;
+
     let revision = retention_revision(&transaction, channel_id)?;
     let report_text = counts_json(&result);
     if result.empty {
@@ -5248,6 +5259,7 @@ pub fn policy_run_with_prepared(
                 "bytes": 0,
                 "cutoff": cutoff,
                 "retention_revision": revision,
+                "coordinator_requests": coordinator_requests,
             }),
             &now_text,
         )?;
@@ -5347,6 +5359,7 @@ pub fn policy_run_with_prepared(
             "cutoff": cutoff,
             "high_water_seq": head_seq,
             "retention_revision": revision,
+                "coordinator_requests": coordinator_requests,
         }),
         &now_text,
     )?;

@@ -2463,6 +2463,313 @@ fn fleet_projects_isolate_overlapping_roles_and_survive_restarts() {
 }
 
 #[test]
+fn coordinator_conversation_recovers_offline_requests_after_promotion() {
+    use serde_json::json;
+
+    if !inside_disposable_keyring(
+        "coordinator_conversation_recovers_offline_requests_after_promotion",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let server = server.restart();
+    let http = support::server::agent();
+    let login = |who: &str| {
+        let response = http
+            .post(&format!("{origin}/web/api/join/password"))
+            .set("origin", &origin)
+            .send_json(json!({
+                "code":support::server::invite(server.address, who, None),
+                "password":"synthetic coordinator conversation password",
+            }))
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        let cookies = response
+            .all("set-cookie")
+            .into_iter()
+            .map(|line| line.split(';').next().unwrap())
+            .collect::<Vec<_>>();
+        let csrf = cookies
+            .iter()
+            .find_map(|cookie| cookie.strip_prefix("postquay-csrf="))
+            .expect("csrf cookie")
+            .to_owned();
+        (cookies.join("; "), csrf)
+    };
+    let (cookie, csrf) = login("sam");
+    let (viewer, _) = login("maya");
+    let former = Computer::new();
+    let successor = Computer::new();
+    for (home, who) in [(&former, "sam"), (&successor, "maya")] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    text(&former.run(&["project", "create", "roles-chat", "--agent", "lead"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&former.run(&["project", "grant", "roles-chat", &account]));
+    for (home, role) in [(&former, "lead"), (&successor, "deputy")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "roles-chat",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&former.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "roles-chat",
+        "--deputies",
+        "deputy",
+    ]));
+    let endpoint = format!("{origin}/web/api/fleet/roles-chat/conversation");
+    let send = |request: &Value| {
+        http.post(&endpoint)
+            .set("origin", &origin)
+            .set("cookie", &cookie)
+            .set("x-postquay-csrf", &csrf)
+            .send_json(request.clone())
+            .map_err(Box::new)
+    };
+    let read = || -> Value {
+        http.get(&endpoint)
+            .set("cookie", &cookie)
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    assert!(http.get(&endpoint).set("cookie", &viewer).call().is_err());
+    let db = server.open_db();
+    let admin_account: String = db
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'sam'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE web_sessions SET strong = 0 WHERE account_id = ?1",
+        [&admin_account],
+    )
+    .unwrap();
+    assert!(http.get(&endpoint).set("cookie", &cookie).call().is_err());
+    db.execute(
+        "UPDATE web_sessions SET strong = 1 WHERE account_id = ?1",
+        [&admin_account],
+    )
+    .unwrap();
+    let operation = || uuid::Uuid::new_v4().to_string();
+    let payload = |question: &str| {
+        json!({
+            "operation_id":operation(), "subject":"Fixture status", "body":question,
+        })
+    };
+    let first = payload("What has the fixture checked?");
+    drop(send(&first).unwrap());
+    let retried: Value = send(&first).unwrap().into_json().unwrap();
+    assert_eq!(retried["replayed"], true);
+    assert_eq!(read()["requests"].as_array().unwrap().len(), 1);
+    let inbox = former.agent(&["coordinator", "inbox"], "");
+    assert_eq!(
+        inbox,
+        former.memory_tool("postquay_coordinator", json!({"action":"inbox"}))
+    );
+    let old_revision = inbox["coordinator_revision"].as_i64().unwrap();
+    let first_id = retried["request"]["request_id"].as_str().unwrap();
+    let acknowledgement = operation();
+    let response = json!({
+        "action":"ack","conversation_request":first_id, "operation_id":acknowledgement,
+        "coordinator_revision":old_revision,
+    });
+    let acknowledged = former.agent(
+        &["coordinator", "respond", "--stdin"],
+        &response.to_string(),
+    );
+    assert_eq!(acknowledged["request"]["state"], "acknowledged");
+    assert_eq!(
+        acknowledged["request"]["acknowledged"]["author"]["role"],
+        "lead"
+    );
+    let other = format!("{origin}/web/api/fleet/other-chat/conversation");
+    text(&former.run(&["project", "create", "other-chat", "--agent", "other-lead"]));
+    let other_history: Value = http
+        .get(&other)
+        .set("cookie", &cookie)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(other_history["requests"].as_array().unwrap().is_empty());
+    assert_ne!(other_history["conversation_id"], retried["conversation_id"]);
+    let refused = payload(&format!("AKIA{}", "T".repeat(16)));
+    assert!(send(&refused).is_err());
+    assert_eq!(read()["requests"].as_array().unwrap().len(), 1);
+    let old_reply = json!({
+        "action":"reply","conversation_request":first_id, "operation_id":operation(),
+        "coordinator_revision":old_revision, "body":"The first fixture passed.",
+    });
+    let replied = former.agent(
+        &["coordinator", "respond", "--stdin"],
+        &old_reply.to_string(),
+    );
+    assert_eq!(replied["request"]["reply"]["author"]["role"], "lead");
+
+    db.execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2000-01-01T00:00:00Z'
+                 WHERE role_name = 'lead'",
+        [],
+    )
+    .unwrap();
+    text(&successor.run(&["role", "check", "--json"]));
+    let pending = payload("What is still blocked?");
+    let saved: Value = send(&pending).unwrap().into_json().unwrap();
+    let second_id = saved["request"]["request_id"].as_str().unwrap();
+    assert_eq!(saved["request"]["state"], "saved");
+    text(&former.run(&[
+        "coordinator",
+        "grant",
+        "deputy",
+        "--project",
+        "roles-chat",
+        "--json",
+    ]));
+    let inherited = successor.agent(&["coordinator", "inbox"], "");
+    assert_eq!(inherited["conversation_id"], retried["conversation_id"]);
+    assert_eq!(inherited["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(inherited["requests"][0]["request_id"], second_id);
+    let reply = json!({
+        "action":"reply","conversation_request":second_id,"operation_id":operation(),
+        "coordinator_revision":inherited["coordinator_revision"],"body":"The successor checked the fixture.",
+    });
+    let stale = former.run_in(
+        former.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "coordinator",
+            "respond",
+            "--stdin",
+            "--json",
+        ],
+        &reply.to_string(),
+    );
+    assert!(
+        ["lease_revoked", "not_coordinator"].contains(&error_code(&stale).as_str()),
+        "{stale:?}"
+    );
+    let mut stale_ack = reply.clone();
+    stale_ack["action"] = json!("ack");
+    stale_ack.as_object_mut().unwrap().remove("body");
+    let stale = former.run_in(
+        former.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "coordinator",
+            "respond",
+            "--stdin",
+            "--json",
+        ],
+        &stale_ack.to_string(),
+    );
+    assert!(
+        ["lease_revoked", "not_coordinator"].contains(&error_code(&stale).as_str()),
+        "{stale:?}"
+    );
+    let recorded = successor.agent(&["coordinator", "respond", "--stdin"], &reply.to_string());
+    assert_eq!(recorded["request"]["reply"]["author"]["role"], "deputy");
+    assert_eq!(
+        recorded["request"]["reply"]["author"]["account_id"],
+        account
+    );
+    assert_eq!(
+        successor.agent(&["coordinator", "respond", "--stdin"], &reply.to_string())["replayed"],
+        true
+    );
+    let history = read();
+    assert_eq!(history["requests"].as_array().unwrap().len(), 2);
+    assert!(history.to_string().contains("The first fixture passed."));
+    assert!(
+        history
+            .to_string()
+            .contains("The successor checked the fixture.")
+    );
+
+    db.execute(
+        "UPDATE channels SET state = 'archived' WHERE name = 'roles-chat'",
+        [],
+    )
+    .unwrap();
+    assert!(send(&payload("Archived call.")).is_err());
+    assert_eq!(read()["requests"].as_array().unwrap().len(), 2);
+    db.execute(
+        "UPDATE channels SET state = 'open' WHERE name = 'roles-chat'",
+        [],
+    )
+    .unwrap();
+    let channel: String = db
+        .query_row(
+            "SELECT channel_id FROM channels WHERE name = 'roles-chat'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute("INSERT INTO retention_policies
+        (channel_id, org_id, enabled, min_age_seconds, max_batch_threads, max_batch_bytes,
+         interval_seconds, granted_by_account_id, granted_at, expires_at, next_due_at, updated_at)
+        SELECT channel_id, org_id, 1, 86400, 10, 100000, 3600, created_by,
+         '2020-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'
+         FROM channels WHERE channel_id = ?1", [&channel]).unwrap();
+    db.execute("UPDATE fleet_coordinator_requests SET created_at = '2020-01-01T00:00:00Z' WHERE request_id = ?1", [first_id]).unwrap();
+    db.execute("UPDATE fleet_coordinator_actions SET created_at = '2020-01-01T00:00:00Z' WHERE request_id = ?1", [first_id]).unwrap();
+    let _restarted = server.restart();
+    wait_for_fixture(|| {
+        let view = read();
+        view["requests"]
+            .as_array()
+            .is_some_and(|requests| requests.len() == 1)
+    });
+    assert!(
+        send(&first).is_err(),
+        "a retired retry must not restore the body"
+    );
+    let stored: (String, bool) = db.query_row(
+        "SELECT body, retired_at IS NOT NULL FROM fleet_coordinator_requests WHERE request_id = ?1",
+        [first_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    db.execute(
+        "UPDATE web_sessions SET revoked_at = '2020-01-01T00:00:00Z' WHERE account_id = ?1",
+        [&admin_account],
+    )
+    .unwrap();
+    assert!(http.get(&endpoint).set("cookie", &cookie).call().is_err());
+    assert_eq!(stored, (String::new(), true));
+}
+
+#[test]
 fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() {
     if !inside_disposable_keyring(
         "role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working",

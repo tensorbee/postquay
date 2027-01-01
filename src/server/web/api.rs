@@ -1,7 +1,7 @@
 //! JSON routes for the web application.
 
 use crate::server::action_approvals::{self, Decision};
-use crate::server::{fleet_audit, fleet_cockpit};
+use crate::server::{coordinator_conversation, fleet_audit, fleet_cockpit};
 
 use super::passkeys::{self, Site};
 use super::passwords::{self, Saved};
@@ -134,6 +134,10 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/fleet/{project}/search", get(fleet_search))
         .route("/web/api/fleet/{project}/promote", post(fleet_promote))
         .route("/web/api/fleet/{project}/send", post(fleet_send))
+        .route(
+            "/web/api/fleet/{project}/conversation",
+            get(conversation_read).post(conversation_send),
+        )
         .route("/web/api/approvals", get(list_approvals))
         .route(
             "/web/api/approvals/{approval_id}",
@@ -1703,6 +1707,38 @@ async fn fleet_promote(
                 now,
                 restore,
             )
+        },
+        json_reply,
+    )
+    .await)
+}
+
+async fn conversation_read(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    Path(project): Path<String>,
+) -> Reply {
+    if !session.strong {
+        return Err(AuthError::PasskeyRequired);
+    }
+    let context = session.context;
+    let data = runtime(&state)?
+        .read(move |connection| coordinator_conversation::read(connection, &context, &project))
+        .await?;
+    Ok(json_reply(data))
+}
+
+async fn conversation_send(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(project): Path<String>,
+    body: Option<Json<coordinator_conversation::Send>>,
+) -> Reply {
+    let request = body.ok_or(AuthError::InvalidPayload)?.0;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            coordinator_conversation::send(connection, &context, &project, request, now)
         },
         json_reply,
     )

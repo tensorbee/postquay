@@ -2291,6 +2291,7 @@ fn fleet_content_write(operation: &Value) -> bool {
     match operation["kind"].as_str() {
         Some("topic_send" | "handoff" | "sync_check" | "approval_request") => true,
         Some("decisions" | "checklist") => operation["input"]["action"] != "list",
+        Some("coordinator_conversation") => operation["input"]["action"] != "inbox",
         _ => false,
     }
 }
@@ -2300,7 +2301,7 @@ fn content_payload(value: &Value) -> &Value {
         Some("fleet_agent")
             if matches!(
                 value["operation"]["kind"].as_str(),
-                Some("decisions" | "checklist" | "handoff")
+                Some("decisions" | "checklist" | "handoff" | "coordinator_conversation")
             ) =>
         {
             &value["operation"]["input"]
@@ -20085,6 +20086,7 @@ fn agent_fleet_command(
                     | "sequence_take"
                     | "sync_check"
                     | "approval_request"
+                    | "coordinator_conversation"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
@@ -20107,8 +20109,12 @@ fn agent_fleet_command(
                     .ok_or_else(ErrorBody::unsupported_remote)?
             );
         }
-        if operation["kind"] == "brief" {
-            reject_fields(&operation, &["kind", "focus"])?;
+        if operation["kind"] == "brief" || operation["kind"] == "coordinator_conversation" {
+            if operation["kind"] == "brief" {
+                reject_fields(&operation, &["kind", "focus"])?;
+            } else {
+                reject_fields(&operation, &["kind", "input"])?;
+            }
             operation["channel_id"] = json!(
                 context
                     .remote_channel_id

@@ -134,6 +134,13 @@ pub(crate) enum Operation {
         fence: Fence,
         input: super::briefing::Handoff,
     },
+    CoordinatorConversation {
+        fence: Fence,
+        agent_id: String,
+        channel_id: String,
+        session_id: String,
+        input: crate::server::coordinator_conversation::Agent,
+    },
     ApprovalRequest {
         fence: Fence,
         channel_id: String,
@@ -1272,6 +1279,42 @@ pub(super) fn run(
                 expected_revision,
                 current.as_ref().ok_or(AuthError::NotFound)?,
                 true,
+                now,
+            )?
+        }
+        Operation::CoordinatorConversation {
+            fence,
+            agent_id,
+            channel_id,
+            session_id,
+            input,
+        } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            let current = current.as_ref().ok_or(AuthError::CoordinatorVacant)?;
+            if fence.role != current.role || current.status != "active" {
+                return Err(AuthError::NotCoordinator);
+            }
+            let actor = crate::server::shared_tasks::actor(&tx, context, &channel_id, &session_id)?;
+            crate::server::shared_tasks::live(&actor, now)?;
+            let belongs: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM role_leases l JOIN channels c ON c.project_id = l.project_id
+                  JOIN projects p ON p.project_id = l.project_id AND c.name = p.name
+                  WHERE l.project_id = ?1 AND l.role_name = ?2 AND l.mailbox_agent_id = ?3
+                  AND c.channel_id = ?4)",
+                params![id, fence.role, agent_id, channel_id], |row| row.get(0),
+            ))?;
+            if !belongs || actor.agent_id != agent_id {
+                return Err(AuthError::NotFound);
+            }
+            crate::server::coordinator_conversation::agent(
+                &tx,
+                context,
+                id,
+                crate::server::coordinator_conversation::Holder {
+                    role: &current.role,
+                    revision: current.revision,
+                },
+                input,
                 now,
             )?
         }

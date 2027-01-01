@@ -3810,6 +3810,14 @@ fn route_agent(args: &[String]) -> Route {
     if args.first().is_some_and(|command| command == "sync-check") {
         return touched_paths::route(&args[1..]);
     }
+    if exact(args, &["coordinator", "inbox", "--json"]) {
+        return Route::AgentFleet(
+            json!({"kind":"coordinator_conversation","input":{"action":"inbox"}}),
+        );
+    }
+    if exact(args, &["coordinator", "respond", "--stdin", "--json"]) {
+        return Route::AgentFleetRequest("coordinator_conversation");
+    }
     if exact(args, &["approval", "request", "--stdin", "--json"]) {
         return Route::AgentFleetRequest("approval_request");
     }
@@ -7352,6 +7360,10 @@ Project fleets:
   postquay agent sync-check --repo NAME --branch NAME --clear --json
   postquay agent sync-check --from-git --json
   postquay agent sync-check --stdin --json
+  postquay agent coordinator inbox --json
+  postquay agent coordinator respond --stdin --json
+                                Acknowledge or reply to an operator request.
+                                Read the coordinator revision in the inbox.
   postquay agent approval request --stdin --json
   postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from

@@ -20,6 +20,7 @@ pub mod config;
 mod content_policy;
 pub mod context;
 pub mod coordination;
+mod coordinator_conversation;
 pub mod db;
 mod decisions;
 pub mod duties;
