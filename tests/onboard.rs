@@ -74,6 +74,11 @@ fn inside_disposable_keyring(test: &str) -> bool {
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if line.starts_with("offline origin resume pilot ") {
+            eprintln!("{line}");
+        }
+    }
     false
 }
 
@@ -3300,6 +3305,8 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
     let (server, origin) = start_server();
     let lead = Computer::new();
     let peer = Computer::new();
+    let mut origin_daemon = support::agent::start(lead.home.path());
+    support::agent::wait_ready(lead.home.path());
     text(&lead.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
     text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
     text(&lead.run(&["project", "create", "fixture-mcp", "--agent", "lead"]));
@@ -3457,7 +3464,53 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
             .unwrap()
             == 2
     });
+    let unanswered = lead.memory_tool(
+        "postquay_send",
+        json!({
+            "to":"build", "operation_id":id(), "kind":"question",
+            "subject":"Unanswered synthetic request", "body":"Is the fixture still blocked?",
+            "requires_response":true,
+        }),
+    );
+    origin_daemon
+        .kill()
+        .expect("interrupt the publishing workstation");
+    origin_daemon.wait().expect("reap the origin daemon");
+    let started = std::time::Instant::now();
+    let ordinary = peer.agent(&["brief", "--format", "json"], "");
+    let ordinary_elapsed = started.elapsed();
+    let started = std::time::Instant::now();
     let packet = peer.agent(&["brief", "--task", task, "--format", "json"], "");
+    let focused_elapsed = started.elapsed();
+    assert!(
+        ordinary["open_inbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["thread_id"] == unanswered["message_id"])
+    );
+    assert!(!packet.to_string().contains("Is the fixture still blocked?"));
+    let ordinary_json = ordinary.to_string();
+    let focused_json = packet.to_string();
+    let facts = [
+        "Recover the published task.",
+        "Check the shared blocker.",
+        "Use the current synthetic decision.",
+    ];
+    let retained = |view: &str| facts.iter().filter(|fact| view.contains(**fact)).count();
+    assert_eq!(retained(&focused_json), facts.len());
+    assert!(!ordinary_json.contains("Private unshared progress."));
+    eprintln!(
+        "offline origin resume pilot ordinary: facts={} bytes={} us={}; focused: facts={} bytes={} us={}",
+        retained(&ordinary_json),
+        ordinary_json.len(),
+        ordinary_elapsed.as_micros(),
+        retained(&focused_json),
+        focused_json.len(),
+        focused_elapsed.as_micros(),
+    );
+    let _reconnected_origin = support::agent::start(lead.home.path());
+    support::agent::wait_ready(lead.home.path());
     assert_eq!(
         packet,
         peer.memory_tool("postquay_brief", json!({"focus":{"task_id":task}}))

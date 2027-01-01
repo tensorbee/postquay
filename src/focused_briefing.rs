@@ -101,8 +101,9 @@ impl Selection {
             self.overflow(continuation);
         }
         let used = self.packet.to_string().len();
+        let item_size = item.to_string().len();
         let rows = self.packet["items"].as_array_mut().expect("array");
-        if rows.len() == LIMIT || used + item.to_string().len() + 1024 > MAX_BYTES {
+        if rows.len() == LIMIT || used + item_size + 1024 > MAX_BYTES {
             self.overflow(continuation);
             self.omit(&item["source_id"], &item["kind"], "packet_limit");
         } else {
@@ -122,15 +123,19 @@ impl Selection {
                 "check" => ("check_for_task", "unverified"),
                 _ => ("task_progress", "reported"),
             };
-            self.add(
-                json!({
-                    "kind": kind, "reason": reason, "evidence": evidence,
-                    "source_id": event["event_id"], "sequence": event["sequence"],
-                    "text": event["text"], "base_commit": event["base_commit"],
-                    "checkout_dirty": event["checkout_dirty"], "binding_id": event["binding_id"],
-                }),
-                continuation,
-            );
+            let mut item = json!({
+                "kind": kind, "reason": reason, "evidence": evidence,
+                "source_id": event["event_id"], "sequence": event["sequence"],
+                "text": event["text"], "base_commit": event["base_commit"],
+                "checkout_dirty": event["checkout_dirty"], "binding_id": event["binding_id"],
+            });
+            if event["references"]
+                .as_array()
+                .is_some_and(|paths| !paths.is_empty())
+            {
+                item["references"] = event["references"].clone();
+            }
+            self.add(item, continuation);
         }
     }
 
@@ -205,8 +210,27 @@ fn refresh_revision(packet: &mut Value) {
 }
 
 /// Annotate claims only when the currently observed checkout can establish a relation.
-pub(crate) fn observe(packet: &mut Value, checkout: Value, binding: Option<&str>) {
+pub(crate) fn observe(
+    packet: &mut Value,
+    checkout: Value,
+    binding: Option<&str>,
+    root: Option<&std::path::Path>,
+) {
+    let canonical = root.and_then(|path| path.canonicalize().ok());
     for item in packet["items"].as_array_mut().into_iter().flatten() {
+        let references = item
+            .as_object_mut()
+            .and_then(|fields| fields.remove("references"));
+        if let Some(references) = references
+            && binding.is_some()
+            && item["binding_id"].as_str() == binding
+        {
+            let missing =
+                crate::task_checkout::unavailable_references(&references, canonical.as_deref());
+            if !missing.is_empty() {
+                item["unavailable_references"] = json!(missing);
+            }
+        }
         if matches!(item["kind"].as_str(), Some("check" | "review" | "finding")) {
             let claimed = if item["kind"] == "check" {
                 item["base_commit"].as_str()
@@ -222,7 +246,9 @@ pub(crate) fn observe(packet: &mut Value, checkout: Value, binding: Option<&str>
                 (Some(left), Some(right)) if !left.eq_ignore_ascii_case(right) => "stale",
                 _ if !same_worktree => "other_worktree",
                 (Some(_), Some(_))
-                    if item["checkout_dirty"] == true || checkout["dirty"] == true =>
+                    if item["checkout_dirty"] == true
+                        || checkout["dirty"] == true
+                        || item.get("unavailable_references").is_some() =>
                     "unverified",
                 (Some(_), Some(_)) => "matches_revision",
                 _ => "unverified",
@@ -344,17 +370,21 @@ pub(crate) fn local(
         (Vec::new(), false)
     };
     let mut query = tx.prepare_cached(
-        "SELECT event_id, sequence, kind, body, base_commit, checkout_dirty, binding_id
+        "SELECT event_id, sequence, kind, body, base_commit, checkout_dirty, binding_id, path_references
          FROM task_events WHERE channel_id = ?1 AND task_id = ?2 AND kind IN ('blocker', 'decision', 'check', 'progress')
          ORDER BY CASE kind WHEN 'blocker' THEN 0 WHEN 'decision' THEN 1 WHEN 'check' THEN 2 ELSE 3 END,
                   sequence DESC LIMIT ?3",
     ).map_err(storage)?;
     let events = query.query_map(params![channel, task, LIMIT as i64 + 1], |row| {
+        let paths: String = row.get(7)?;
+        let references: Vec<String> = serde_json::from_str(&paths).map_err(|cause| {
+            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(cause))
+        })?;
         Ok(json!({
             "event_id":row.get::<_, String>(0)?, "sequence":row.get::<_, i64>(1)?,
             "kind":row.get::<_, String>(2)?, "text":row.get::<_, String>(3)?,
             "base_commit":row.get::<_, Option<String>>(4)?, "checkout_dirty":row.get::<_, Option<bool>>(5)?,
-            "binding_id":row.get::<_, String>(6)?,
+            "binding_id":row.get::<_, String>(6)?, "references":references,
         }))
     }).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
     let (priority, supplement): (Vec<_>, Vec<_>) = events

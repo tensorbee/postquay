@@ -259,7 +259,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
     let state = private_state();
     let home = state.path();
-    let _daemon = agent::start(home);
+    let mut daemon = agent::start(home);
     agent::wait_ready(home);
     let (root, first) = project(home, "parallel");
     git(&root, &["init", "--quiet", "--template="]);
@@ -420,17 +420,50 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
         ))["focused_briefing"]
             .clone()
     };
+    daemon.kill().expect("interrupt the workstation daemon");
+    daemon.wait().expect("reap the interrupted daemon");
+    let _recovered = agent::start(home);
+    agent::wait_ready(home);
+    let started = std::time::Instant::now();
+    let legacy = resume(&root, &first);
+    let legacy_elapsed = started.elapsed();
+    let started = std::time::Instant::now();
     let packet = focused(&root, &first);
+    let focused_elapsed = started.elapsed();
+    let legacy_json = legacy.to_string();
+    let focused_json = packet.to_string();
+    let facts = [
+        "Check the new revision",
+        "The fixture must be reopened.",
+        "Synthetic unresolved finding.",
+        "Checked the reference",
+    ];
+    let retained = |view: &str| facts.iter().filter(|fact| view.contains(**fact)).count();
+    let unrelated = |view: &str| {
+        view.matches("Synthetic progress ").count()
+            + usize::from(view.contains("Competing proposal"))
+    };
+    assert_eq!(retained(&focused_json), facts.len());
+    assert!(unrelated(&focused_json) < unrelated(&legacy_json));
+    eprintln!(
+        "local resume pilot legacy: facts={} unrelated={} bytes={} us={}; focused: facts={} unrelated={} bytes={} us={}",
+        retained(&legacy_json),
+        unrelated(&legacy_json),
+        legacy_json.len(),
+        legacy_elapsed.as_micros(),
+        retained(&focused_json),
+        unrelated(&focused_json),
+        focused_json.len(),
+        focused_elapsed.as_micros(),
+    );
     assert_eq!(packet, focused(&root, &first));
     assert_eq!(packet["items"][0]["text"], "Check the new revision");
     assert_eq!(packet["items"][1]["kind"], "blocker");
-    assert!(
-        packet["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| { item["kind"] == "check" && item["applicability"] == "stale" })
-    );
+    assert!(packet["items"].as_array().unwrap().iter().any(|item| {
+        item["kind"] == "check"
+            && item["applicability"] == "stale"
+            && item["unavailable_references"] == json!(["reference"])
+    }));
     assert!(packet.to_string().contains("Synthetic unresolved finding."));
     assert!(
         packet["continue_with"]

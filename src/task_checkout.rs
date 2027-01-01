@@ -115,7 +115,7 @@ pub fn annotate_response(mut envelope: Value, shared: bool) -> Value {
                 let mut checkout = observe(&root);
                 checkout["worktree"] = json!(root);
                 checkout["binding_id"] = json!(binding);
-                crate::focused_briefing::observe(packet, checkout, binding.as_deref());
+                crate::focused_briefing::observe(packet, checkout, binding.as_deref(), Some(&root));
                 crate::focused_briefing::update_revision_match(&mut envelope["data"]);
             } else {
                 annotate(&root, binding.as_deref(), &mut envelope["data"]);
@@ -143,6 +143,25 @@ pub fn annotate_shared(root: &Path, data: &mut Value) {
     data["checkout"] = checkout;
 }
 
+pub(crate) fn unavailable_references<'a>(
+    references: &'a Value,
+    root: Option<&Path>,
+) -> Vec<&'a str> {
+    references
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|reference| {
+            !root.is_some_and(|base| {
+                base.join(reference)
+                    .canonicalize()
+                    .is_ok_and(|path| path.starts_with(base))
+            })
+        })
+        .collect()
+}
+
 pub fn annotate(root: &Path, binding: Option<&str>, data: &mut Value) {
     let checkout = observe(root);
     let canonical = root.canonicalize().ok();
@@ -161,20 +180,11 @@ pub fn annotate(root: &Path, binding: Option<&str>, data: &mut Value) {
                 (_, _, false) => "other_worktree",
                 _ => "unverified",
             };
-            let missing = event["references"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|reference| {
-                    local
-                        && !canonical.as_ref().is_some_and(|base| {
-                            base.join(reference)
-                                .canonicalize()
-                                .is_ok_and(|path| path.starts_with(base))
-                        })
-                })
-                .collect::<Vec<_>>();
+            let missing = if local {
+                unavailable_references(&event["references"], canonical.as_deref())
+            } else {
+                Vec::new()
+            };
             if local && !found_check && event["kind"] == "check" {
                 found_check = true;
                 latest_check = match (

@@ -359,7 +359,7 @@ pub(super) fn focused(
     }
     selected.add_task_events(supplementary, "agent_memory_shared");
     let mut result = selected.finish();
-    focused_briefing::observe(&mut result["focused_briefing"], checkout, None);
+    focused_briefing::observe(&mut result["focused_briefing"], checkout, None, None);
     focused_briefing::update_revision_match(&mut result);
     Ok(result)
 }
