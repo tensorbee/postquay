@@ -21,8 +21,8 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-107 | [plan](../../.claude/plans/F-107-design.md) | Chat with coordinator and request project status | M | done | - | F-106 |
 | F-108 | [plan](../../.claude/plans/F-108-design.md) | Preview and send project instructions | M | done | - | F-106, F-107 |
 | F-110 | [plan](../../.claude/plans/F-110-design.md) | Route fleet agent communication through the coordinator | L | done | - | F-087, F-088, F-106 |
-| F-109 | [plan](../../.claude/plans/F-109-design.md) | First-run and coordinator conversation pilot | M | pending | - | F-104, F-105, F-107, F-108, F-110 |
+| F-109 | [plan](../../.claude/plans/F-109-design.md) | First-run and coordinator conversation pilot | M | done | - | F-104, F-105, F-107, F-108, F-110 |
 
-Ready to start: F-109
+Ready to start: none
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

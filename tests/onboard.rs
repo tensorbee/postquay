@@ -77,6 +77,7 @@ fn inside_disposable_keyring(test: &str) -> bool {
     for line in String::from_utf8_lossy(&output.stderr).lines() {
         if line.starts_with("offline origin resume pilot ")
             || line.starts_with("team first-exchange rehearsal ")
+            || line.starts_with("S22 team rehearsal ")
         {
             eprintln!("{line}");
         }
@@ -2784,7 +2785,35 @@ fn fleet_broker_routes_a_worker_question_through_the_successor() {
         return;
     }
     unlock_keyring();
-    let (server, origin) = start_server();
+    let started = std::time::Instant::now();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let server = server.restart();
+    let browser = support::server::agent();
+    let sign_in = browser
+        .post(&format!("{origin}/web/api/join/password"))
+        .set("origin", &origin)
+        .send_json(json!({
+            "code":support::server::invite(server.address, "sam", None),
+            "password":"synthetic shared rehearsal password",
+        }))
+        .unwrap();
+    let cookies = sign_in
+        .all("set-cookie")
+        .into_iter()
+        .map(|line| line.split(';').next().unwrap())
+        .collect::<Vec<_>>();
+    let csrf = cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix("postquay-csrf="))
+        .unwrap();
+    let cookie_header = cookies.join("; ");
     let lead = Computer::new();
     let api = Computer::new();
     let web = Computer::new();
@@ -2798,6 +2827,27 @@ fn fleet_broker_routes_a_worker_question_through_the_successor() {
         text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
     }
     let project = "broker-fixture";
+    let endpoint = |route: &str| format!("{origin}/web/api/fleet/{project}/{route}");
+    let post = |route: &str, body: Value| -> Value {
+        browser
+            .post(&endpoint(route))
+            .set("origin", &origin)
+            .set("cookie", &cookie_header)
+            .set("x-postquay-csrf", csrf)
+            .send_json(body)
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    let read_chat = || -> Value {
+        browser
+            .get(&endpoint("conversation"))
+            .set("cookie", &cookie_header)
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
     text(&lead.run(&["project", "create", project, "--agent", "lead"]));
     let db = server.open_db();
     for who in ["maya", "lee"] {
@@ -2855,6 +2905,14 @@ fn fleet_broker_routes_a_worker_question_through_the_successor() {
     assert_eq!(topical["code"], "coordinator_required", "{topical}");
 
     db.execute("UPDATE role_leases SET last_heartbeat_utc = '2000-01-01T00:00:00Z' WHERE role_name = 'lead'", []).unwrap();
+    let status = json!({
+        "operation_id":op(),"subject":"Project status","body":"What is still blocked in the synthetic project?",
+    });
+    drop(post("conversation", status.clone()));
+    let saved_status = post("conversation", status);
+    assert_eq!(saved_status["replayed"], true);
+    assert_eq!(saved_status["request"]["state"], "saved");
+    assert_eq!(read_chat()["requests"].as_array().unwrap().len(), 1);
     let ask = json!({
         "action":"ask","operation_id":op(),"body":"Please ask the web role about the synthetic response shape.","role":"web",
     });
@@ -2876,6 +2934,26 @@ fn fleet_broker_routes_a_worker_question_through_the_successor() {
         "--json",
     ]));
     let inbox = deputy.agent(&["broker", "inbox"], "");
+    let status_inbox = deputy.agent(&["coordinator", "inbox"], "");
+    assert_eq!(
+        status_inbox["requests"][0]["request_id"],
+        saved_status["request"]["request_id"]
+    );
+    let status_action = |action| {
+        json!({
+            "action":action,"conversation_request":saved_status["request"]["request_id"],
+            "coordinator_revision":status_inbox["coordinator_revision"],"operation_id":op(),
+        })
+    };
+    deputy.memory_tool("postquay_coordinator", status_action("ack"));
+    assert_eq!(read_chat()["requests"][0]["state"], "acknowledged");
+    let mut reply_status = status_action("reply");
+    reply_status["body"] = json!("The response shape is awaiting the web role.");
+    deputy.memory_tool("postquay_coordinator", reply_status);
+    assert_eq!(
+        read_chat()["requests"][0]["reply"]["author"]["role"],
+        "deputy"
+    );
     let id = &saved["request"]["broker_id"];
     assert_eq!(inbox["requests"][0]["broker_id"], *id);
     let forward = json!({
@@ -2968,6 +3046,42 @@ fn fleet_broker_routes_a_worker_question_through_the_successor() {
         "",
     );
     assert_eq!(visible["target"]["revision"]["head"], head);
+    let instruction = json!({
+        "operation_id":op(),"destination":{"kind":"broadcast"},
+        "subject":"Synthetic project instruction","body":"Hold the response shape until the review finishes.",
+    });
+    let message_count = || {
+        db.query_row("SELECT count(*) FROM messages", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = message_count();
+    let preview = post("instruction-preview", instruction.clone());
+    assert_eq!(preview["audience"], json!(["api", "deputy", "lead", "web"]));
+    assert_eq!(message_count(), before);
+    let confirmation = json!({"request":instruction,"confirmation":preview["confirmation"]});
+    let receipt = post("instruction-confirm", confirmation.clone());
+    assert_eq!(receipt["audience"], preview["audience"]);
+    assert_eq!(message_count(), before + receipt["sent"].as_i64().unwrap());
+    assert_eq!(
+        post("instruction-confirm", confirmation)["message_ids"],
+        receipt["message_ids"]
+    );
+    assert_eq!(message_count(), before + receipt["sent"].as_i64().unwrap());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM fleet_topic_subscriptions",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0,
+    );
+    eprintln!(
+        "S22 team rehearsal elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 #[test]

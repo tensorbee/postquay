@@ -101,6 +101,8 @@ postquay here --project checkout --role builder --harness codex --yes
 
 For Antigravity, configure the ACP client to start `postquay run agy acp` in the bound checkout. Postquay adds its local MCP server to the ACP workspace session.
 
+**5. Ask for status or send an instruction.** On the operator's workstation, open **Fleet** in the Web App and select the project. **Chat with coordinator** saves a request for the current or next holder. **Send project instruction** lets you preview an audience and explicitly publish. Fleet agents can ask the coordinator to contact another role without subscribing to a topic. [Team walkthrough](docs/guide/multi-repo-fleet-playbook.html#step-c--start-the-project-conversation)
+
 ## Save and share task memory
 
 From a folder set up with `postquay here`, run `postquay task create --stdin` with a brief and an operation ID. Give your agent the returned task ID so it can save decisions and checks. Run `postquay task resume --id TASK_ID` to inspect the task and checkout after a restart. Local task memory works without a server. [Local task guide](docs/guide/index.html#task-memory)

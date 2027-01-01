@@ -111,3 +111,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S22 · [F-107 Chat with coordinator and request project status](as-built/S22/F-107.md) · 2027-01-01
 - S22 · [F-108 Preview and send project instructions](as-built/S22/F-108.md) · 2027-01-01
 - S22 · [F-110 Route fleet agent communication through the coordinator](as-built/S22/F-110.md) · 2027-01-01
+- S22 · [F-109 First-run and coordinator conversation pilot](as-built/S22/F-109.md) · 2027-01-01

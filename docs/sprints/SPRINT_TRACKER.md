@@ -113,3 +113,4 @@ Generated from done stories and completion records.
 | F-107 | Chat with coordinator and request project status | S22 | M | not measured | 2027-01-01 |
 | F-108 | Preview and send project instructions | S22 | M | not measured | 2027-01-01 |
 | F-110 | Route fleet agent communication through the coordinator | S22 | L | not measured | 2027-01-01 |
+| F-109 | First-run and coordinator conversation pilot | S22 | M | not measured | 2027-01-01 |
