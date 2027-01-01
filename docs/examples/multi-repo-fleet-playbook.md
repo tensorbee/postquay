@@ -28,6 +28,18 @@ This playbook translates a distributed five-repository engineering fleet (`acme-
 
 ## 2. Server Setup with Embedded SQLite
 
+### Install from GitHub Pages
+
+Use the signed release mirror to install the Postquay binary on the server host and on each Linux or macOS workstation once a signed release is published.
+
+```console
+curl -fsSLo postquay-install.sh https://tensorbee.github.io/postquay/install.sh &&
+  sh postquay-install.sh --base-url https://tensorbee.github.io/postquay --yes --path &&
+  "$HOME/.local/bin/postquay" --version
+```
+
+The installer verifies the signed release manifest and the archive before installation. The GitHub Pages URL requires published release artifacts, and S20 is currently local. See the [installer reference](../guide/operator-reference.html#install) for trust verification and offline mirrors.
+
 ### Binary setup
 
 On the host that will run the hub (a Mac mini, office Linux box or VPS):
@@ -37,14 +49,13 @@ On the host that will run the hub (a Mac mini, office Linux box or VPS):
 postquay serve --config /etc/postquay/server.toml
 
 # 2. Create the organisation and first operator join link
-postquay server setup \
-  --config /etc/postquay/server.toml \
+POSTQUAY_SERVER_CONFIG=/etc/postquay/server.toml postquay server setup \
   --organisation "ExampleEng" \
   --name "Operator" \
   --address "https://quay.example.invalid"
 
 # 3. Create one-use invite links for each teammate or workstation account
-postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
+POSTQUAY_SERVER_CONFIG=/etc/postquay/server.toml postquay server invite "Operator-Mac2"
 ```
 
 ### Compose and fleet configuration
@@ -229,7 +240,7 @@ You are role `proto` (or `validator` / `docs`) in project `clinical-imaging`.
 
 1. Outgoing session saves continuity:
    ```console
-   postquay agent handoff --note "PR #412 green; awaiting BUILD IAM prefix update before QA deploy"
+   postquay agent handoff --note "PR #412 green; awaiting BUILD IAM prefix update before QA deploy" --json
    ```
 2. Start the new session in Claude Code, Codex or Antigravity inside the same checkout.
 3. Incoming session runs `postquay agent brief` (or MCP `postquay_brief`) and immediately receives every open question, pinned ruling, held lock, pending deploy item and handoff note — zero copy-pasted handoff walls.

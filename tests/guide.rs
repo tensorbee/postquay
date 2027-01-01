@@ -28,7 +28,11 @@ struct Signature {
     raw: String,
 }
 
-const GUIDES: [&str; 2] = ["index.html", "operator-reference.html"];
+const GUIDES: [&str; 3] = [
+    "index.html",
+    "operator-reference.html",
+    "multi-repo-fleet-playbook.html",
+];
 
 fn read_guide(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -370,6 +374,12 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
         });
         let variables = variables.count();
         tokens.drain(..variables);
+        // The fleet playbook enters each checkout before configuring it.
+        if tokens.first().is_some_and(|word| word == "cd")
+            && tokens.get(2).is_some_and(|word| word == "&&")
+        {
+            tokens.drain(..=2);
+        }
         let program = tokens.first().and_then(|word| word.rsplit('/').next());
         if program != Some("postquay") {
             continue;
@@ -560,8 +570,13 @@ fn guide_commands_match_the_real_cli_and_the_files_are_self_contained() {
         assert_no_external_resources(&html);
 
         let paths = command_paths(&html, &help);
+        let minimum_commands = if name == "multi-repo-fleet-playbook.html" {
+            20
+        } else {
+            40
+        };
         assert!(
-            paths.len() >= 40,
+            paths.len() >= minimum_commands,
             "{name} should carry a substantial set of copyable commands, found {}",
             paths.len()
         );

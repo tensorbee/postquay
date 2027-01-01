@@ -72,6 +72,7 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <li><a href="#screen">Operate Postquay</a></li>
 <li><a href="#team">Work with a team</a></li>
 <li><a href="#web">The web app</a></li>
+<li><a href="multi-repo-fleet-playbook.html">Fleet playbook</a></li>
 <li><a href="#commands">Command list</a></li>
 <li><a href="#problems">When something goes wrong</a></li>
 <li><a href="#status">What is ready today</a></li>
@@ -496,7 +497,7 @@ postquay agent wait --heartbeat 30s --timeout 120 --json</pre>
 <p>Open <strong>Fleet</strong> from <code>postquay web</code> to check who is working, send a status, and review action approvals. The operator can promote an available deputy when the current coordinator goes offline. Roles keep their mailboxes, locks and shared history on the server.</p>
 <p>Before editing the same repository as another role, register your changes with <code class="cmd">postquay agent sync-check --from-git --json</code>. To move an existing role to another workstation, open the new checkout after joining the same server and claim the role there.</p>
 <pre class="cmd">postquay role claim ROLE --project PROJECT --force-handover --harness claude-code --json</pre>
-<p>See the <a href="operator-reference.html#fleet-pilot">operator reference</a> for coordination, allocation and approvals, and the <a href="../examples/multi-repo-fleet-playbook.md">five-repo pilot</a> for the staged rehearsal.</p>
+<p>See the <a href="operator-reference.html#fleet-pilot">operator reference</a> for coordination, allocation and approvals, and the <a href="multi-repo-fleet-playbook.html">five-repo pilot</a> for the staged rehearsal.</p>
 </section>
 
 <section id="commands">
