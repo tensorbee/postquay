@@ -1,14 +1,14 @@
-# Current Sprint, S18
+# Current Sprint, S19
 
-Branch: `sprint/s18`
+Branch: `sprint/s19`
 
-## S18, Context-clear continuity, decisions and full MCP
+## S19, Multi-repo coordination registries and searchable audit trail
 
 Milestone: Multi-repo fleets
 
-Goal: Let any freshly cleared or rotated coding session across Claude Code, Codex and Antigravity inherit open questions, pinned rulings, deploy actions and handoff context in one command or MCP call.
+Goal: Prevent cross-repo migration, story-key and file-edit collisions with server-enforced registries and make messages, decisions and lease history searchable and exportable.
 
-Exit: Clear and rotate a session across two harnesses; `agent brief` and `agent mcp` return identical open `requires_response` items, active pinned decisions, pending deploy actions and the latest handoff note without copying prompts.
+Exit: Race two roles for disjoint SQL migration slots and story keys with strict unique winners, trigger a live touched-file overlap warning before PR conflict, trace a past decision with FTS5 search and export its thread to Markdown while keeping retired/purged content absent.
 
 Design: [docs/hld/19-fleet-coordination.md](../hld/19-fleet-coordination.md)
 
@@ -16,11 +16,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-090 | [plan](../../.claude/plans/F-090-design.md) | Project pinned decisions ledger | M | done | - | F-086, F-088 |
-| F-091 | [plan](../../.claude/plans/F-091-design.md) | Pending operational and deploy runbook checklist | S | done | - | F-086, F-090 |
-| F-092 | [plan](../../.claude/plans/F-092-design.md) | Deterministic role briefing and explicit session handoffs | M | done | - | F-087, F-088, F-090, F-091, F-075 |
-| F-093 | [plan](../../.claude/plans/F-093-design.md) | Full-surface local MCP server | L | done | - | F-092, F-078 |
+| F-094 | - | Disjoint allocation locks and atomic sequence pools | L | pending | - | F-087, F-092 |
+| F-095 | - | Touched-file sync registry and overlap warnings | M | pending | - | F-086, F-094 |
+| F-096 | - | Searchable audit trail and Markdown export | M | pending | - | F-090, F-092, F-082 |
 
-Ready to start: none
+Ready to start: F-094, F-096
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
