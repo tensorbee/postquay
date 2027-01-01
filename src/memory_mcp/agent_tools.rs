@@ -94,7 +94,16 @@ impl AgentTool {
                 json!({"seq":{"type":"integer","minimum":0},"topic":{"type":"boolean"}}),
                 json!(["seq"]),
             ),
-            Self::Brief => ("Read the current role briefing.", json!({}), json!([])),
+            Self::Brief => (
+                "Read the current role briefing.",
+                json!({
+                    "focus":{"type":"object","properties":{
+                        "task_id":{"type":"string","format":"uuid"},
+                        "review_id":{"type":"string","format":"uuid"}
+                    },"additionalProperties":false}
+                }),
+                json!([]),
+            ),
             Self::Handoff => (
                 "Record a versioned handoff note for the current role.",
                 json!({"note":{"type":"string","minLength":1,"maxLength":4096},
@@ -223,7 +232,17 @@ impl AgentTool {
                 args.insert("kind".into(), json!("ack"));
                 service::fleet_agent(session, Value::Object(args))
             }
-            Self::Brief => service::fleet_agent(session, json!({"kind":"brief"})),
+            Self::Brief => {
+                let focus = args.remove("focus");
+                if !args.is_empty() {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                let mut operation = json!({"kind":"brief"});
+                if let Some(focus) = focus {
+                    operation["focus"] = focus;
+                }
+                service::fleet_agent(session, operation)
+            }
             Self::Handoff => {
                 args.entry("operation_id")
                     .or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));

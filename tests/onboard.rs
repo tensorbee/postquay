@@ -3406,6 +3406,77 @@ fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
         lead.memory_tool("postquay_brief", json!({})),
         lead.agent(&["brief", "--format", "json"], "")
     );
+    lead.memory_tool("postquay_decisions", json!({
+        "action":"supersede", "operation_id":id(), "decision":"Use the current synthetic decision.",
+        "predecessor":decision["decision_id"],
+    }));
+    let context: Value = serde_json::from_str(&text(&lead.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "context",
+        "--json",
+    ])))
+    .unwrap();
+    let created = lead.agent(&["memory", "create", "--stdin"], &json!({
+        "operation_id":id(), "title":"Shared focused fixture", "goal":"Recover the published task.",
+    }).to_string());
+    let task = created["task_id"].as_str().unwrap();
+    let blocker = lead.agent(&["memory", "append", "--stdin"], &json!({
+        "operation_id":id(), "task_id":task, "kind":"blocker", "text":"Check the shared blocker.",
+    }).to_string());
+    lead.agent(&["memory", "append", "--stdin"], &json!({
+        "operation_id":id(), "task_id":task, "kind":"progress", "text":"Private unshared progress.",
+    }).to_string());
+    let choice = json!({
+        "operation_id":id(), "task_id":task, "destination_binding":context["context"]["binding"],
+        "event_ids":[blocker["event_id"]],
+    });
+    let share = |verb, input: Value| {
+        serde_json::from_str::<Value>(&text(&lead.run_in(
+            lead.folder.path(),
+            &["task", verb, "--stdin", "--json"],
+            &input.to_string(),
+        )))
+        .unwrap()["data"]
+            .clone()
+    };
+    let preview = share("share-preview", choice.clone());
+    share(
+        "share-confirm",
+        json!({"choice":choice,"digest":preview["digest"],"confirm":"SHARE"}),
+    );
+    wait_for_fixture(|| {
+        server
+            .open_db()
+            .query_row(
+                "SELECT count(*) FROM shared_task_events WHERE task_id = ?1",
+                [task],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 2
+    });
+    let packet = peer.agent(&["brief", "--task", task, "--format", "json"], "");
+    assert_eq!(
+        packet,
+        peer.memory_tool("postquay_brief", json!({"focus":{"task_id":task}}))
+    );
+    let packet = &packet["focused_briefing"];
+    assert_eq!(packet["items"][0]["text"], "Recover the published task.");
+    assert_eq!(packet["items"][1]["text"], "Check the shared blocker.");
+    assert!(
+        packet
+            .to_string()
+            .contains("Use the current synthetic decision.")
+    );
+    assert!(
+        !packet
+            .to_string()
+            .contains("Keep the synthetic role briefing.")
+    );
+    assert!(!packet.to_string().contains("Private unshared progress."));
+
     assert_eq!(
         lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],
         "finished"

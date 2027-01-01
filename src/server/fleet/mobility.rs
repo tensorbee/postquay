@@ -125,6 +125,10 @@ pub(crate) enum Operation {
         fence: Fence,
         channel_id: Option<String>,
         agent_id: Option<String>,
+        focus: Option<crate::focused_briefing::Focus>,
+        session_id: Option<String>,
+        #[serde(default)]
+        include_reviews: bool,
     },
     Handoff {
         fence: Fence,
@@ -1053,11 +1057,20 @@ pub(super) fn run(
     now: SystemTime,
     restore: Uuid,
 ) -> Result<Value, AuthError> {
-    let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let focused = matches!(&op, Operation::Brief { focus: Some(_), .. });
+    let tx = db(connection.transaction_with_behavior(if focused {
+        TransactionBehavior::Deferred
+    } else {
+        TransactionBehavior::Immediate
+    }))?;
     require_active_member(&tx, context)?;
     let (project_id, admin) = project_access(&tx, context, project)?;
     let id = project_id.as_str();
-    let current = observe(&tx, id, now)?;
+    let current = if focused {
+        coordinator(&tx, id)?
+    } else {
+        observe(&tx, id, now)?
+    };
     let ttl = current.as_ref().map_or(HEARTBEAT_SECONDS, |c| c.ttl);
     let require_admin = || {
         require_human_member(&tx, context)?;
@@ -1157,22 +1170,37 @@ pub(super) fn run(
             fence,
             channel_id,
             agent_id,
+            focus,
+            session_id,
+            include_reviews,
         } => {
             validate_fence(&tx, context, id, &fence, restore)?;
             match (channel_id.as_deref(), agent_id.as_deref()) {
                 (Some(channel), Some(agent)) => {
-                    let locks = list_locks(&tx, id, now, ttl)?;
                     let scope = super::briefing::Scope {
                         project: id,
                         role: &fence.role,
                         channel,
                         agent,
                     };
-                    let mut result = super::briefing::read(&tx, context, &scope, locks)?;
+                    let mut result = if let Some(focus) = focus {
+                        require_human_member(&tx, context)?;
+                        let session = session_id.as_deref().ok_or(AuthError::InvalidPayload)?;
+                        let actor =
+                            crate::server::shared_tasks::actor(&tx, context, channel, session)?;
+                        crate::server::shared_tasks::live(&actor, now)?;
+                        if actor.agent_id != agent {
+                            return Err(AuthError::NotFound);
+                        }
+                        super::briefing::focused(&tx, context, &scope, &focus, include_reviews)?
+                    } else {
+                        let locks = list_locks(&tx, id, now, ttl)?;
+                        super::briefing::read(&tx, context, &scope, locks)?
+                    };
                     result["project"] = json!(project);
                     result
                 }
-                (None, None) => super::checklist::briefing(&tx, id)?,
+                (None, None) if focus.is_none() => super::checklist::briefing(&tx, id)?,
                 _ => return Err(AuthError::InvalidPayload),
             }
         }

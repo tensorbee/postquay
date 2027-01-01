@@ -79,6 +79,8 @@ const VISIBLE: &str = "
           AND c.project_id = d.project_id AND m.account_id = ?3
           AND m.state = 'active' AND r.seq >= m.visible_from_seq
           AND NOT EXISTS(SELECT 1 FROM channel_lifecycle l WHERE l.channel_id = c.channel_id AND l.phase = 'purging')
+          AND NOT EXISTS(SELECT 1 FROM message_retirements retired
+              WHERE retired.channel_id = msg.channel_id AND retired.message_id = msg.message_id)
     ))";
 
 fn list(

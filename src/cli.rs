@@ -355,6 +355,7 @@ enum Route {
     },
     AgentBrief {
         markdown: bool,
+        focus: Option<crate::focused_briefing::Focus>,
     },
     AgentDecision {
         action: Option<&'static str>,
@@ -372,7 +373,12 @@ enum Route {
     AgentMemoryWrite(&'static str),
     AgentReviewShow(String, Option<i64>),
     AgentReviewMutation(&'static str),
-    AgentMemoryResume(String, Option<i64>),
+    AgentMemoryResume {
+        task_id: String,
+        before: Option<i64>,
+        focused: bool,
+        review_id: Option<String>,
+    },
     AgentMemoryList(Option<String>),
     AgentMemoryStop,
     AgentMemoryCaptureStatus,
@@ -652,7 +658,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 }),
             ))
         }
-        Route::AgentBrief { markdown } => agent_brief(session.as_deref(), markdown),
+        Route::AgentBrief { markdown, focus } => agent_brief(session.as_deref(), markdown, focus),
         Route::AgentFleetRequest(kind) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -763,16 +769,22 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 serde_json::json!({"after": after}),
             ))
         }
-        Route::AgentMemoryResume(task_id, before) => {
+        Route::AgentMemoryResume {
+            task_id,
+            before,
+            focused,
+            review_id,
+        } => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
             };
-            let result = service::task_memory(
-                "memory_resume",
-                session,
-                serde_json::json!({"task_id": task_id, "before": before}),
-            )
-            .map(|value| crate::task_checkout::annotate_response(value, false));
+            let mut input = json!({"task_id": task_id, "before": before});
+            if focused || review_id.is_some() {
+                input["focused"] = json!(true);
+                input["review_id"] = json!(review_id);
+            }
+            let result = service::task_memory("memory_resume", session, input)
+                .map(|value| crate::task_checkout::annotate_response(value, false));
             service_result(result)
         }
         Route::AgentAttachment(message_id, file_id) => {
@@ -3762,18 +3774,24 @@ fn route_agent(args: &[String]) -> Route {
             };
         }
         Some("brief") => {
-            return match parse_command_args(&args[1..], &["format"], &["json"]) {
+            return match parse_command_args(
+                &args[1..],
+                &["format", "task", "review"],
+                &["json", "focused"],
+            ) {
                 Ok((words, mut flags, switches)) if words.is_empty() => {
-                    match flags.remove("format").as_deref() {
-                        Some("md") if !switches.contains("json") => {
-                            Route::AgentBrief { markdown: true }
-                        }
-                        Some("json") => Route::AgentBrief { markdown: false },
-                        None => Route::AgentBrief {
-                            markdown: !switches.contains("json"),
-                        },
-                        _ => Route::Failure(ErrorBody::invalid_request()),
-                    }
+                    let task_id = flags.remove("task");
+                    let review_id = flags.remove("review");
+                    let focus =
+                        (task_id.is_some() || review_id.is_some() || switches.contains("focused"))
+                            .then_some(crate::focused_briefing::Focus { task_id, review_id });
+                    let markdown = match flags.remove("format").as_deref() {
+                        Some("md") if !switches.contains("json") => true,
+                        Some("json") => false,
+                        None => !switches.contains("json"),
+                        _ => return Route::Failure(ErrorBody::invalid_request()),
+                    };
+                    Route::AgentBrief { markdown, focus }
                 }
                 _ => Route::Failure(ErrorBody::invalid_request()),
             };
@@ -4023,8 +4041,12 @@ fn route_agent(args: &[String]) -> Route {
             }
         }
         "memory" if args.get(1).is_some_and(|verb| verb == "resume") => {
-            match parse_command_args(&args[2..], &["task", "before"], &["json"]) {
-                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+            match parse_command_args(
+                &args[2..],
+                &["task", "before", "review"],
+                &["json", "focused"],
+            ) {
+                Ok((positionals, mut values, switches)) if positionals.is_empty() => {
                     let Some(task) = values.remove("task") else {
                         return Route::Failure(ErrorBody::invalid_payload());
                     };
@@ -4035,7 +4057,12 @@ fn route_agent(args: &[String]) -> Route {
                         },
                         None => None,
                     };
-                    Route::AgentMemoryResume(task, before)
+                    Route::AgentMemoryResume {
+                        task_id: task,
+                        before,
+                        focused: switches.contains("focused"),
+                        review_id: values.remove("review"),
+                    }
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
             }
@@ -5816,11 +5843,19 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
     service_result(result)
 }
 
-fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
+fn agent_brief(
+    session: Option<&str>,
+    markdown: bool,
+    focus: Option<crate::focused_briefing::Focus>,
+) -> ExitCode {
     let Some(session) = session else {
         return failure(no_session());
     };
-    let result = service::fleet_agent(session, json!({"kind": "brief"}));
+    let mut operation = json!({"kind": "brief"});
+    if let Some(focus) = focus {
+        operation["focus"] = json!(focus);
+    }
+    let result = service::fleet_agent(session, operation);
     if !markdown {
         return service_result(result);
     }
@@ -5834,6 +5869,29 @@ fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
 }
 
 fn briefing_markdown(data: &Value) -> String {
+    if let Some(packet) = data.get("focused_briefing") {
+        let mut output = String::from("# Focused briefing\n");
+        for row in packet["items"].as_array().into_iter().flatten() {
+            let kind = shown(row["kind"].as_str().unwrap_or_default());
+            let state = row["applicability"].as_str().map(shown).unwrap_or_default();
+            let text = row["text"]
+                .as_str()
+                .or_else(|| row["target"]["revision"]["head"].as_str())
+                .unwrap_or_default();
+            output.push_str(&format!(
+                "\n- {kind} {state} — {}",
+                shown(text).replace('\n', " ")
+            ));
+        }
+        if let Some(steps) = packet["continue_with"]
+            .as_array()
+            .filter(|steps| !steps.is_empty())
+        {
+            let commands: Vec<_> = steps.iter().filter_map(Value::as_str).collect();
+            output.push_str(&format!("\n\nContinue with {}", commands.join(", ")));
+        }
+        return output;
+    }
     let mut output = String::from("# Role briefing");
     let clean = |value: &Value| {
         shown(value.as_str().unwrap_or_default())
@@ -6674,7 +6732,7 @@ Project fleets:
                                 phrase or --yes. Operator-only.
   postquay task list [--after ID] [--json]
   postquay task show --id ID [--json]
-  postquay task resume --id ID [--json]
+  postquay task resume --id ID [--focused] [--review ID] [--json]
                                 Read the task and inspect this checkout.
   postquay task create --stdin [--json]
                                 Read title, goal and operation_id as JSON.
@@ -7155,7 +7213,7 @@ Project fleets:
   postquay agent checklist add --stdin --json
   postquay agent checklist done ITEM_ID --stdin --json
   postquay agent checklist list [--all] [--after SEQ] --json
-  postquay agent brief [--format md|json]
+  postquay agent brief [--focused] [--task ID] [--review ID] [--format md|json]
   postquay agent handoff --note TEXT [--operation-id UUID] --json
   postquay agent lock list --json
   postquay agent lock acquire KEY --json
@@ -7298,7 +7356,7 @@ Project fleets:
   postquay agent memory create --stdin --json
   postquay agent memory append --stdin --json
   postquay agent memory list [--after ID] --json
-  postquay agent memory resume --task ID [--before SEQUENCE] --json
+  postquay agent memory resume --task ID [--before SEQUENCE] [--focused] [--review ID] --json
   postquay agent review list [--after ID] --json
   postquay agent review block --stdin --json
   postquay agent review request --stdin --json

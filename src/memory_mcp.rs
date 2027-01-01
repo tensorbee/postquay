@@ -41,7 +41,9 @@ impl Tool {
             Self::Resume => (
                 "Read a saved task from your approved workspace.",
                 json!({"task_id": {"type": "string", "format": "uuid"},
-                    "before": {"type": "integer", "minimum": 1}}),
+                    "before": {"type": "integer", "minimum": 1},
+                    "focused": {"type": "boolean"},
+                    "review_id": {"type": "string", "format": "uuid"}}),
                 json!(["task_id"]),
             ),
             Self::Shared => (

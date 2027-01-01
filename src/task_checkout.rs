@@ -111,7 +111,14 @@ pub fn annotate_response(mut envelope: Value, shared: bool) -> Value {
                 .pointer("/context/binding")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            annotate(&root, binding.as_deref(), &mut envelope["data"]);
+            if let Some(packet) = envelope["data"].get_mut("focused_briefing") {
+                let mut checkout = observe(&root);
+                checkout["worktree"] = json!(root);
+                checkout["binding_id"] = json!(binding);
+                crate::focused_briefing::observe(packet, checkout, binding.as_deref());
+            } else {
+                annotate(&root, binding.as_deref(), &mut envelope["data"]);
+            }
         }
     }
     envelope

@@ -2079,9 +2079,31 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
-        WorkerRequest::Fleet(body) => match remote_body(cache, identity, store, remote, |token| {
-            remote.fleet(&identity.origin, token, &body)
-        }) {
+        WorkerRequest::Fleet(mut body) => match (|| {
+            if body["operation"]["kind"] == "brief" && !body["operation"]["focus"].is_null() {
+                let channel = body_string(&body["operation"], "channel_id")?;
+                let agent = body_string(&body["operation"], "agent_id")?;
+                with_session_retry(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &channel,
+                    &agent,
+                    |cache, session| {
+                        body["operation"]["session_id"] = serde_json::json!(session);
+                        Ok(remote_body(cache, identity, store, remote, |token| {
+                            remote.fleet(&identity.origin, token, &body)
+                        })?)
+                    },
+                )
+            } else {
+                Ok(remote_body(cache, identity, store, remote, |token| {
+                    remote.fleet(&identity.origin, token, &body)
+                })?)
+            }
+        })() {
             Ok(value) if body["action"] == "attach" => match parse_membership(&value) {
                 Ok(membership) => WorkerReport {
                     outcome: WorkerOutcome::Joined(membership),
@@ -2095,7 +2117,7 @@ fn run_job(
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
-            Err(failure) => WorkerReport::failed(failure),
+            Err(failure) => failure.into_report(),
         },
         WorkerRequest::WebLink => match remote_body(cache, identity, store, remote, |token| {
             remote.web_link(&identity.origin, token)

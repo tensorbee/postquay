@@ -18,7 +18,8 @@ pub(super) fn route(group: &str, args: &[String]) -> Route {
     };
     let (command, input) = match (group, verb.as_str()) {
         ("task", "list") => ("task_operator_list", cursor(args)),
-        ("task", "show" | "resume") => ("task_operator_open", task_id(args)),
+        ("task", "show") => ("task_operator_open", task_id(args)),
+        ("task", "resume") => ("task_operator_open", task_resume(args)),
         ("task", "create") => ("task_operator_create", stdin(args)),
         ("task", "archive") => ("task_operator_archive", stdin(args)),
         ("task", "remove-preview") => ("task_operator_remove_preview", task_id(args)),
@@ -56,6 +57,21 @@ fn task_id(args: &[String]) -> Result<Input, ErrorBody> {
         .remove("id")
         .ok_or_else(ErrorBody::invalid_payload)?;
     Ok(Input::Value(json!({"task_id": task})))
+}
+
+fn task_resume(args: &[String]) -> Result<Input, ErrorBody> {
+    let (words, mut values, switches) =
+        parse_command_args(args, &["id", "review"], &["json", "focused"])?;
+    if !words.is_empty() {
+        return Err(ErrorBody::unsupported());
+    }
+    let task = values.remove("id").ok_or_else(ErrorBody::invalid_payload)?;
+    let review = values.remove("review");
+    let mut payload = json!({"task_id": task});
+    if switches.contains("focused") || review.is_some() {
+        payload["focus"] = json!(review);
+    }
+    Ok(Input::Value(payload))
 }
 
 fn review(args: &[String]) -> Result<Input, ErrorBody> {

@@ -18,6 +18,7 @@ fn private_state() -> tempfile::TempDir {
         .expect("private task journal")
 }
 
+#[track_caller]
 fn ok(output: std::process::Output) -> Value {
     let result = agent::envelope(&output);
     assert!(output.status.success(), "{result}");
@@ -364,6 +365,98 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
     assert_eq!(resumed["brief"]["title"], "Current brief");
     assert_eq!(resumed["brief_proposals"][0]["title"], "Competing proposal");
     assert_eq!(resumed["brief_proposals"][0]["binding_id"], second);
+
+    ok(write(
+        &root,
+        &first,
+        "append",
+        json!({
+            "operation_id": Uuid::new_v4().to_string(), "task_id":task, "kind":"blocker",
+            "text":"The fixture must be reopened.",
+        }),
+    ));
+    for number in 0..18 {
+        ok(write(
+            &root,
+            &first,
+            "append",
+            json!({
+                "operation_id":Uuid::new_v4().to_string(), "task_id":task, "kind":"progress",
+                "text":format!("Synthetic progress {number}"),
+            }),
+        ));
+    }
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let review = ok(agent::session_run_stdin(
+        home, &root, &first, &["agent", "review", "request", "--stdin", "--json"],
+        json!({
+            "operation_id":Uuid::new_v4().to_string(), "reviewer":"reviewer", "task_id":task,
+            "target":{"repository":"synthetic","base":base,"head":head,"scope":"Check task recovery."},
+        }).to_string().as_bytes(),
+    ));
+    let review_id = review["review_id"].as_str().unwrap();
+    let pass_id = review["pass_id"].as_str().unwrap();
+    ok(agent::session_run_stdin(
+        home, &second_root, &second, &["agent", "review", "finding", "--stdin", "--json"],
+        json!({
+            "operation_id":Uuid::new_v4().to_string(), "review_id":review_id, "pass":1, "pass_id":pass_id,
+            "action":{"summary":"Synthetic unresolved finding."},
+        }).to_string().as_bytes(),
+    ));
+    let focused = |cwd: &Path, binding: &str| {
+        ok(agent::session_run_in(
+            home,
+            cwd,
+            binding,
+            &[
+                "agent",
+                "memory",
+                "resume",
+                "--task",
+                task,
+                "--focused",
+                "--json",
+            ],
+        ))["focused_briefing"]
+            .clone()
+    };
+    let packet = focused(&root, &first);
+    assert_eq!(packet, focused(&root, &first));
+    assert_eq!(packet["items"][0]["text"], "Check the new revision");
+    assert_eq!(packet["items"][1]["kind"], "blocker");
+    assert!(
+        packet["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["kind"] == "check" && item["applicability"] == "stale" })
+    );
+    assert!(packet.to_string().contains("Synthetic unresolved finding."));
+    assert!(
+        packet["continue_with"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|read| read == "task_resume")
+    );
+    assert!(!packet.to_string().contains("Competing proposal"));
+    assert!(packet.to_string().len() < 24 * 1024);
+    let guest = home.join("unrelated-task-reviewer");
+    std::fs::create_dir(&guest).unwrap();
+    let not_participant = agent::bind(home, &guest, "parallel", "guest");
+    let unreviewed = focused(&guest, &not_participant);
+    assert!(!unreviewed.to_string().contains(review_id));
+    error(
+        agent::session_run_in(
+            home,
+            &guest,
+            &not_participant,
+            &[
+                "agent", "memory", "resume", "--task", task, "--review", review_id, "--json",
+            ],
+        ),
+        "not_found",
+    );
 }
 
 #[test]

@@ -31,8 +31,9 @@ mod doctor;
 mod domain;
 mod file_io;
 mod fleet_binding;
-mod ipc;
 #[cfg_attr(not(unix), allow(dead_code))]
+mod focused_briefing;
+mod ipc;
 mod journal;
 mod legacy;
 mod lifecycle;

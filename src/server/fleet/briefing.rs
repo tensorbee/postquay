@@ -2,6 +2,7 @@
 
 use super::{AuthContext, AuthError, db};
 use crate::content_guard::Field;
+use crate::focused_briefing::{self, Focus, Selection};
 use crate::server::events::rfc3339_utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -72,13 +73,12 @@ pub(super) struct Scope<'a> {
     pub agent: &'a str,
 }
 
-pub(super) fn read(
+fn visibility(
     conn: &Connection,
     context: &AuthContext,
     scope: &Scope<'_>,
-    locks: Value,
-) -> Result<Value, AuthError> {
-    let floor: i64 = db(conn.query_row(
+) -> Result<i64, AuthError> {
+    db(conn.query_row(
         "SELECT m.visible_from_seq
          FROM channel_memberships m
          JOIN channel_agents a USING(channel_id, agent_id)
@@ -89,7 +89,16 @@ pub(super) fn read(
            AND NOT EXISTS (SELECT 1 FROM channel_lifecycle l WHERE l.channel_id = c.channel_id AND l.phase = 'purging')",
         params![scope.channel, scope.agent, context.account_id, scope.project, context.org.org_id],
         |row| row.get(0),
-    ).optional())?.ok_or(AuthError::NotFound)?;
+    ).optional())?.ok_or(AuthError::NotFound)
+}
+
+pub(super) fn read(
+    conn: &Connection,
+    context: &AuthContext,
+    scope: &Scope<'_>,
+    locks: Value,
+) -> Result<Value, AuthError> {
+    let floor = visibility(conn, context, scope)?;
     let role = db(conn.query_row(
         "SELECT repo, branch, head_sha, harness, active_job_summary, job_label, job_stage, job_progress,
                 topic_acknowledged_seq
@@ -212,4 +221,144 @@ fn topics(
         },
     ))?;
     db(rows.collect())
+}
+
+pub(super) fn focused(
+    conn: &Connection,
+    context: &AuthContext,
+    scope: &Scope<'_>,
+    focus: &Focus,
+    include_reviews: bool,
+) -> Result<Value, AuthError> {
+    if !focus.validate() {
+        return Err(AuthError::InvalidPayload);
+    }
+    let floor = visibility(conn, context, scope)?;
+    let (checkout, acknowledged): (Value, i64) = db(conn.query_row(
+        "SELECT repo, branch, head_sha, topic_acknowledged_seq, worktree_path, lease_epoch
+         FROM role_leases WHERE project_id = ?1 AND role_name = ?2",
+        params![scope.project, scope.role],
+        |row| Ok((json!({
+            "repository":row.get::<_, String>(0)?, "branch":row.get::<_, Option<String>>(1)?,
+            "head":row.get::<_, Option<String>>(2)?, "state":"registered",
+            "worktree":row.get::<_, String>(4)?, "lease_epoch":row.get::<_, i64>(5)?,
+        }), row.get(3)?)),
+    ))?;
+    let generation: i64 = db(conn.query_row(
+        "SELECT generation FROM channels WHERE channel_id = ?1",
+        [scope.channel],
+        |row| row.get(0),
+    ))?;
+    let mut selected = Selection::new(
+        focus,
+        checkout.clone(),
+        json!({
+            "scope":"shared", "channel_id":scope.channel, "generation":generation,
+        }),
+    );
+    let mut supplementary = Vec::new();
+    if let Some(task) = &focus.task_id {
+        let (brief, order, revision): (String, i64, i64) = db(conn
+            .query_row(
+                "SELECT e.record_json, e.event_order, COALESCE(e.brief_revision, 1)
+             FROM shared_task_events e
+             WHERE e.channel_id = ?1 AND e.task_id = ?2 AND e.visibility_seq >= ?3
+               AND e.kind = 'brief' AND COALESCE(e.brief_applied, 1) = 1 AND e.record_json <> '{}'
+               AND NOT EXISTS(SELECT 1 FROM shared_task_retirements r
+                   WHERE r.channel_id = e.channel_id AND r.task_id = e.task_id)
+             ORDER BY e.event_order DESC LIMIT 1",
+                params![scope.channel, task, floor],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional())?
+        .ok_or(AuthError::NotFound)?;
+        let brief: Value = serde_json::from_str(&brief).map_err(|_| AuthError::Internal)?;
+        selected.add(json!({
+            "kind":"goal", "reason":"selected_task_goal", "source_id":brief["source_event_id"],
+            "title":brief["title"], "text":brief["text"], "sequence":order, "task_revision":revision,
+        }), "agent_memory_shared");
+        let mut query = db(conn.prepare_cached(
+            "SELECT event_order, record_json FROM shared_task_events
+             WHERE channel_id = ?1 AND task_id = ?2 AND visibility_seq >= ?3
+               AND record_json <> '{}' AND kind IN ('blocker', 'decision', 'check', 'progress')
+             ORDER BY CASE kind WHEN 'blocker' THEN 0 WHEN 'decision' THEN 1 WHEN 'check' THEN 2 ELSE 3 END,
+                      event_order DESC LIMIT ?4",
+        ))?;
+        let rows = db(query.query_map(
+            params![
+                scope.channel,
+                task,
+                floor,
+                focused_briefing::LIMIT as i64 + 1
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ))?;
+        let mut priority = Vec::new();
+        for row in rows {
+            let (sequence, record) = db(row)?;
+            let event: Value = serde_json::from_str(&record).map_err(|_| AuthError::Internal)?;
+            let mapped = json!({
+                "sequence":sequence, "event_id":event["source_event_id"], "kind":event["kind"],
+                "text":event["text"], "base_commit":event["commit"], "checkout_dirty":event["dirty"],
+            });
+            if event["kind"] == "progress" {
+                supplementary.push(mapped);
+            } else {
+                priority.push(mapped);
+            }
+        }
+        if priority.len() + supplementary.len() > focused_briefing::LIMIT {
+            selected.overflow("agent_memory_shared");
+        }
+        selected.add_task_events(priority, "agent_memory_shared");
+    }
+
+    let blockers = topics(conn, scope, true, acknowledged)?;
+    if blockers.len() == SECTION_LIMIT as usize {
+        selected.overflow("agent_brief");
+    }
+    for blocker in blockers {
+        selected.add(json!({
+            "kind":"blocker", "reason":"addressed_blocking_update", "source_id":blocker["message_id"],
+            "text":blocker["summary"], "sequence":blocker["seq"], "evidence":"reported",
+        }), "agent_brief");
+    }
+
+    let decisions =
+        crate::server::decisions::briefing(conn, context, scope.project, scope.channel)?;
+    for area in ["project", "channel"] {
+        for decision in decisions[area].as_array().into_iter().flatten() {
+            selected.add(json!({
+                "kind":"decision", "reason":"active_pinned_decision", "source_id":decision["decision_id"],
+                "text":decision["decision"], "scope":area, "source":decision["source"],
+            }), "agent_decisions");
+        }
+    }
+    if decisions["has_more"] == true {
+        selected.overflow("agent_decisions");
+    }
+
+    let actor = crate::review::Actor {
+        channel: scope.channel,
+        agent: scope.agent,
+        visible_from: floor,
+        device: &context.device_id,
+        label: "",
+    };
+    let (reviews, more) = if include_reviews {
+        focused_briefing::authorised_reviews(conn, &actor, focus, true)
+            .map_err(crate::server::reviews::error)?
+    } else if focus.review_id.is_some() {
+        return Err(AuthError::NotFound);
+    } else {
+        (Vec::new(), false)
+    };
+    selected.add_reviews(reviews, "agent_review");
+    if more {
+        selected.overflow("agent_review");
+    }
+    selected.add_task_events(supplementary, "agent_memory_shared");
+    let mut packet = selected.finish();
+    focused_briefing::observe(&mut packet, checkout, None);
+    Ok(json!({"focused_briefing": packet}))
 }
