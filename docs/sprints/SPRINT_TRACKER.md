@@ -114,3 +114,4 @@ Generated from done stories and completion records.
 | F-108 | Preview and send project instructions | S22 | M | not measured | 2027-01-01 |
 | F-110 | Route fleet agent communication through the coordinator | S22 | L | not measured | 2027-01-01 |
 | F-109 | First-run and coordinator conversation pilot | S22 | M | not measured | 2027-01-01 |
+| F-111 | Expert UX audit and usability baseline | S23 | M | not measured | 2027-01-01 |

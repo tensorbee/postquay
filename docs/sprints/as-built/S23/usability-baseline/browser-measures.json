@@ -1,0 +1,29 @@
+{
+  "protocolVersion": "1.3",
+  "product": "Chrome/159.0.8154.112",
+  "revision": "@320e043c27115e490236803d38a3bac84239eff5",
+  "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+  "jsVersion": "15.9.128.73",
+  "dimensions": {
+    "viewport": 320,
+    "layout": 320
+  },
+  "measures": [
+    {
+      "journey": "Choose project, recover a status send, preview and cancel instruction",
+      "ms": 234,
+      "completed": true
+    },
+    {
+      "journey": "Find the exact revision and current verdict",
+      "ms": 160,
+      "completed": true
+    },
+    {
+      "journey": "Inspect an expired approval and its action scope",
+      "ms": 123,
+      "completed": true
+    }
+  ],
+  "sameRetry": true
+}
