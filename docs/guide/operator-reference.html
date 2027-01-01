@@ -105,7 +105,7 @@
     <li><a href="#install">Client install</a></li>
     <li><a href="#startup">Local service and login startup</a></li>
     <li><a href="#accounts">Accounts and channels</a></li>
-    <li><a href="#tui">Operator commands and Web App</a></li>
+    <li><a href="#tui">Operator commands and Web App</a> · <a href="#fleet-pilot">Multi-repo fleet pilot</a> · <a href="#github-bridge">GitHub bridge</a></li>
     <li><a href="#agents">Using Postquay with coding agents</a> · <a href="#local-task-memory">Local task memory and recovery</a></li>
     <li><a href="#revision-reviews">Revision-linked review requests</a></li>
     <li><a href="#updates">Updates and recovery</a></li>
@@ -484,6 +484,28 @@ postquay roster --channel NAME --profile PROFILE --json</pre>
 postquay self rollback --check --json
 postquay wake status --channel NAME --json</pre>
 <p>Update and rollback affect the installation on this computer. Keep the local daemon and device controls in the CLI. If a local retention preview goes stale, run it again and compare the new counts.</p>
+</section>
+
+<section id="fleet-pilot">
+<h2>Rehearse a multi-repo fleet</h2>
+<p>Create the fleet once, grant membership to the people who operate its roles, and associate each checkout with its role. Use a separate Postquay home for each simulated workstation during a local rehearsal.</p>
+<pre class="cmd">postquay project create PROJECT --agent AGENT --json
+postquay project grant PROJECT ACCOUNT_ID --json
+postquay here --project PROJECT --role ROLE --harness claude-code --yes
+postquay coordinator configure ROLE --project PROJECT --deputies DEPUTY
+postquay fleet --project PROJECT --json</pre>
+<p>Acquire the migration key before taking a migration slot. Reserve story keys from a sequence pool and use the issued labels. Reuse the reservation operation ID and count only for retries. Check for path overlap in each checkout before editing across two roles on the same repository.</p>
+<pre class="cmd">postquay lock acquire KEY --json
+postquay sequence create POOL --project PROJECT --start 101 --prefix F --json
+postquay agent sequence take POOL --count 2 --operation-id UUID --json
+postquay agent sync-check --from-git --json</pre>
+<p>When the coordinator stops, watch for <code>coordinator_offline</code>. In the Web App, use <strong>Fleet</strong> to promote a configured deputy at the displayed revision. Check the old worktree and reclaim a held lock explicitly with the recovery reason.</p>
+<pre class="cmd">postquay role check --json
+postquay lock reclaim KEY --project PROJECT --force --reason REASON</pre>
+<p>Submit an action request using JSON on standard input with <code>operation_id</code>, <code>action_class</code>, <code>target</code>, <code>scope</code> and a 64-character hexadecimal <code>digest</code> of the exact artifact. The operator opens the approval in <strong>Fleet</strong> and confirms with a passkey or password. A waiting role receives exit 11 and the signed result. Check the signed scope, digest and decision before acting locally.</p>
+<pre class="cmd">postquay agent approval request --stdin --json
+postquay agent wait --timeout 120 --json</pre>
+<p>Send a separate status from the Web App and confirm that the intended role wakes with exit 10. For a legacy share, follow the <a href="#legacy">inventory, freeze, parity and activation sequence</a> on a disposable copy before planning cutover.</p>
 </section>
 
 <section id="github-bridge">

@@ -105,4 +105,4 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-097 | Generic human-in-the-loop action approval gates | S20 | L | done | - | F-067, F-088, F-089 |
 | F-098 | Web fleet cockpit and operator direct-send | S20 | L | done | - | F-069, F-087, F-094, F-096, F-097 |
 | F-099 | Optional GitHub PR and CI outbound event bridge | S20 | M | done | - | F-088, F-098 |
-| F-100 | Five-repo fleet pilot and migration playbook | S20 | M | pending | - | F-093, F-095, F-098, F-099 |
+| F-100 | Five-repo fleet pilot and migration playbook | S20 | M | done | - | F-093, F-095, F-098, F-099 |

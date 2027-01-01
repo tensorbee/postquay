@@ -101,3 +101,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S20 · [F-097 Generic human-in-the-loop action approval gates](as-built/S20/F-097.md) · 2027-01-01
 - S20 · [F-098 Web fleet cockpit and operator direct-send](as-built/S20/F-098.md) · 2027-01-01
 - S20 · [F-099 Optional GitHub PR and CI outbound event bridge](as-built/S20/F-099.md) · 2027-01-01
+- S20 · [F-100 Five-repo fleet pilot and migration playbook](as-built/S20/F-100.md) · 2027-01-01

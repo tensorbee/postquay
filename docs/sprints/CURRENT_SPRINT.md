@@ -19,8 +19,8 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-097 | [plan](../../.claude/plans/F-097-design.md) | Generic human-in-the-loop action approval gates | L | done | - | F-067, F-088, F-089 |
 | F-098 | [plan](../../.claude/plans/F-098-design.md) | Web fleet cockpit and operator direct-send | L | done | - | F-069, F-087, F-094, F-096, F-097 |
 | F-099 | [plan](../../.claude/plans/F-099-design.md) | Optional GitHub PR and CI outbound event bridge | M | done | - | F-088, F-098 |
-| F-100 | [plan](../../.claude/plans/F-100-design.md) | Five-repo fleet pilot and migration playbook | M | pending | - | F-093, F-095, F-098, F-099 |
+| F-100 | [plan](../../.claude/plans/F-100-design.md) | Five-repo fleet pilot and migration playbook | M | done | - | F-093, F-095, F-098, F-099 |
 
-Ready to start: F-100
+Ready to start: none
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

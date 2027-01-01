@@ -9,6 +9,8 @@
 mod fixture_git;
 #[path = "support/github_stub.rs"]
 mod github_stub;
+#[path = "support/s20_pilot.rs"]
+mod s20_pilot;
 mod support;
 #[path = "support/terminal.rs"]
 mod terminal;
