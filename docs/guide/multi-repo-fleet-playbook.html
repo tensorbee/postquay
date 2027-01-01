@@ -163,6 +163,10 @@ footer{margin-top:2.5rem;border-top:1px solid var(--line);color:var(--muted)}
 </tbody>
 </table>
 <p>One machine can fill both roles with a single installation. If all your agents run on one machine and you only need local messaging, use the <a href="index.html#use">single-computer setup</a>.</p>
+<h3>Build from GitHub source</h3>
+<p>On the server host and each Linux or macOS workstation, use the reviewed source tag while signed binaries await publication. Install Rust and a C compiler first. <a href="index.html#install">Build prerequisites</a></p>
+<pre class="cmd"><code>cargo install --git https://github.com/tensorbee/postquay.git --tag s23 --locked
+postquay --version</code></pre>
 <section id="install-from-github-pages" class="level3">
 <h3>Install from GitHub Pages on both kinds of machine</h3>
 <p>Run this on the server host and each Linux or macOS workstation once a signed release is published. Skip this step on machines where Postquay is already installed.</p>
@@ -257,6 +261,7 @@ cd /work/acme-val      &amp;&amp; postquay here --project clinical-imaging --rol
 <li><strong>Project operator.</strong> Use <strong>Send project instruction</strong> to send to selected roles or the whole project. Check the resolved audience and final text in <strong>Preview instruction</strong>. Use <strong>Confirm and send</strong> to publish and view the receipt.</li>
 </ol>
 <p>The normal conversation and instruction flow needs no subscriptions. All harnesses run on their workstations and connect outbound.</p>
+<p>In <strong>Pending work</strong>, open <strong>Review evidence</strong> to check the full Git revision and verdict. If an action approval has expired, use <strong>Return to project</strong> and ask the requesting role for a fresh request.</p>
 </section>
 <section id="step-d--run-the-role-during-the-work-session" class="level3">
 <h3>Step D — Run the role during the work session</h3>

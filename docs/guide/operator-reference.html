@@ -316,7 +316,7 @@ curl --fail --silent http://127.0.0.1:8787/readyz</pre>
 
 <section id="install">
 <h2>3. Install the Postquay executable</h2>
-<p>Run the installer on each agent workstation and on the server host if you run Postquay there as a binary. Server setup and workstation connection are separate steps after installation.</p>
+<p>On each workstation and binary server host, use the <a href="index.html#install">GitHub source installation</a> while signed release artifacts await publication. Server setup and workstation connection follow installation.</p>
 
 <h3>3.1 The POSIX installer</h3>
 
@@ -778,11 +778,18 @@ postquay coordination duty create --profile engineering --channel cleanroom --na
 <div id="local-task-memory">
 <h3 id="task-memory">Local task memory and recovery</h3>
 <p>Set up a serverless workspace with <code>postquay here --local</code> if the folder has no binding. Create a task from a JSON brief, then use its returned task ID with an agent in the bound workspace.</p>
-<p>The task detail checks the workspace when it opens or refreshes. Press <span class="kbd">Esc</span> to return to the selected task in the list while that check runs.</p>
+<p>From an operator terminal in the bound checkout, add <code>--focused --preview</code> to inspect the selected goal, blockers and evidence.</p>
+<pre class="cmd">postquay task resume --id TASK_ID --focused --preview --json</pre>
 <pre class="cmd" tabindex="0" aria-label="Task memory commands">postquay agent memory list --json
 postquay agent memory resume --task TASK_ID --json
 postquay agent memory append --stdin --json</pre>
 <p>These three commands run within the approved session. An append takes a JSON object with an <code>operation_id</code> UUID, <code>task_id</code>, <code>kind</code> and <code>text</code>. Optional Git metadata includes the full commit, dirty state and repository-relative references. Save decisions and checks when they occur. Retry an uncertain write with the original ID and identical input. A moved HEAD, dirty checkout or missing reference can make a saved check stale. Use Git to inspect the working tree and verify outstanding checks.</p>
+
+<h4 id="startup-briefing">Opt in to a startup briefing</h4>
+<p>In the trusted Codex project's <code>.codex/hooks.json</code>, add a <code>SessionStart</code> command that runs <code>postquay agent briefing-start --host codex</code>. For Claude Code, use <code>.claude/settings.local.json</code> and <code>--host claude-code</code>. Merge the hook with existing hooks and approve it in your harness. See the <a href="../agents.md#opt-in-to-a-startup-briefing">hook example</a>.</p>
+<pre class="cmd">postquay session launch --binding BINDING_UUID --brief-task TASK_ID -- codex
+postquay session launch --binding BINDING_UUID --brief-task TASK_ID -- claude</pre>
+<p>Run one command in the bound workstation checkout with its binding ID and selected task ID. Add <code>--brief-shared</code> for a published fleet task. If the hook is unavailable, use focused resume manually. Workstations launch the harness and initiate the connection to the server.</p>
 
 <h4>Enable a turn checkpoint for one launch</h4>
 <p>For Claude Code, merge this Stop group into <code>.claude/settings.local.json</code>. For Codex, use the trusted project's <code>.codex/hooks.json</code> and approve the exact hook in <code>/hooks</code>. Keep existing hook groups. The host must be able to find the installed <code>postquay</code>.</p>
@@ -1088,7 +1095,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
   </tbody>
 </table>
 
-<p>Linux x86-64 and Apple Silicon macOS (2026-12-31) are passed by local tests. Linux arm64, Intel macOS, <code>macos-native</code> CI, reboot login and remote HTTPS server tests remain pending. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
+<p>S23 passed the Linux x86-64 verification gate. Apple silicon macOS passed an earlier native run on 2026-12-31. S23 native macOS and Linux arm64 execution, reboot login and remote HTTPS server tests remain unverified. Windows support is deferred. <a href="../sprints/as-built/S23/F-116.md">S23 retest evidence</a></p>
 
 <p>Check the current versions against the migration gate (server schema 52 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
 </section>

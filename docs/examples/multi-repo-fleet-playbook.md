@@ -39,6 +39,15 @@ The same Postquay executable runs on the server host and the workstations. Insta
 
 One machine can fill both roles with a single installation. If all your agents run on one machine and you only need local messaging, use the [single-computer setup](../../README.md#use-it-on-one-computer).
 
+### Build from GitHub source
+
+On the server host and each Linux or macOS workstation, use the reviewed source tag while signed binaries await publication. Install Rust and a C compiler first. [Build prerequisites](../guide/index.html#install)
+
+```console
+cargo install --git https://github.com/tensorbee/postquay.git --tag s23 --locked
+postquay --version
+```
+
 ### Install from GitHub Pages on both kinds of machine
 
 Run this on the server host and each Linux or macOS workstation once a signed release is published. Skip this step on machines where Postquay is already installed.
@@ -133,6 +142,8 @@ A fresh checkout can take an already-held role with `postquay role claim infra -
 4. **Project operator.** Use **Send project instruction** to send to selected roles or the whole project. Check the resolved audience and final text in **Preview instruction**. Use **Confirm and send** to publish and view the receipt.
 
 The normal conversation and instruction flow needs no topic subscriptions. All harnesses run on the workstations and connect outbound.
+
+In **Pending work**, open **Review evidence** to check the full Git revision and verdict. If an action approval has expired, use **Return to project** and ask the requesting role for a fresh request.
 
 ### Step D — Run the role during the work session
 

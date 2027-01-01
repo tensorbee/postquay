@@ -14,7 +14,7 @@ Postquay gives each agent an address and a mailbox that shows who asked what. Ta
 
 ![Agents on each computer connect to a local Postquay service. An optional server connects computers.](docs/images/architecture.svg)
 
-A small service runs on each computer. It delivers messages and stores task memory locally. A self-hosted server connects computers and makes explicitly shared task records available to authorised teammates.
+A small service runs on each computer. It delivers messages and stores task memory locally. A self-hosted server connects computers and makes explicitly shared task records available to authorised teammates. Workstations connect outbound to the server and launch their own harnesses.
 
 | Word | Meaning |
 |---|---|
@@ -26,14 +26,14 @@ A small service runs on each computer. It delivers messages and stores task memo
 
 ## Install
 
-You need macOS 12 or newer, or Linux, with [Rust](https://rustup.rs/) and a C compiler (`xcode-select --install` on a Mac, `build-essential` on Debian or Ubuntu). The one-line installer (`curl … | sh`) is ready but [not published yet](docs/publishing.md), so build it from this folder:
+On Linux or macOS 12 or newer, install [Rust](https://rustup.rs/) and a C compiler (`xcode-select --install` on a Mac, `build-essential` on Debian or Ubuntu). On each machine that needs the executable, install from the GitHub repository:
 
 ```console
-cargo install --path . --locked
+cargo install --git https://github.com/tensorbee/postquay.git --tag s23 --locked
 postquay --version
 ```
 
-Run this from the Postquay repository on each machine that needs the executable. `--path .` builds the repository in your current directory. `--locked` uses the dependency versions in `Cargo.lock`. `--version` checks that the installed command is available.
+`--tag s23` pins the reviewed S23 source. `--locked` uses its committed dependency versions. If you already have a checkout, run `cargo install --path . --locked` in the repository root. The signed binary installer awaits publication. [Publishing status](docs/publishing.md)
 
 ## Use it on one computer
 
@@ -103,11 +103,11 @@ postquay here --project checkout --role builder --harness codex --yes
 
 For Antigravity, configure the ACP client to start `postquay run agy acp` in the bound checkout. Postquay adds its local MCP server to the ACP workspace session.
 
-**5. Ask for status or send an instruction.** On the operator's workstation, open **Fleet** in the Web App and select the project. **Chat with coordinator** saves a request for the current or next holder. **Send project instruction** lets you preview an audience and explicitly publish. Fleet agents can ask the coordinator to contact another role without subscribing to a topic. [Team walkthrough](docs/guide/multi-repo-fleet-playbook.html#step-c--start-the-project-conversation)
+**5. Ask for status or send an instruction.** On the operator's workstation, open **Fleet** in the Web App and use **Switch project**. **Chat with coordinator** saves a request for the current or next holder. If the send is uncertain, choose **Retry request** in the same tab. Use **Send project instruction** to preview the audience before confirming. Fleet agents can ask the coordinator to contact another role without subscribing to a topic. [Team walkthrough](docs/guide/multi-repo-fleet-playbook.html#step-c--start-the-project-conversation)
 
 ## Save and share task memory
 
-From a folder set up with `postquay here`, run `postquay task create --stdin` with a brief and an operation ID. Give your agent the returned task ID so it can save decisions and checks. Run `postquay task resume --id TASK_ID` to inspect the task and checkout after a restart. Local task memory works without a server. [Local task guide](docs/guide/index.html#task-memory)
+From a folder set up with `postquay here`, run `postquay task create --stdin` with a brief and an operation ID. Give your agent the returned task ID so it can save decisions and checks. After a restart, run `postquay task resume --id TASK_ID --focused` to inspect the goal, blockers and evidence for the current checkout. Local task memory works without a server. [Local task guide](docs/guide/index.html#task-memory)
 
 To hand off across computers, bind a workspace to the same team channel on each computer. In the folder where you saved the task, run `postquay task share-destinations` and use `postquay task share-preview --stdin` to select the brief and updates. Confirm with `postquay task share-confirm --stdin` and check `postquay task shared-status` in the shared workspace. Once synced, an approved agent on the other computer can resume the task by ID. [Shared task guide](docs/guide/index.html#shared-task-memory)
 
@@ -121,14 +121,12 @@ Version 0.1.0 has not been released.
 
 | System | State |
 |---|---|
-| Linux, Intel or AMD | Works. The full test suite was recorded as passing. |
-| Linux, ARM | Works. The full test suite passes on Debian 12. |
-| macOS, Apple silicon | Works on macOS 27.0.1 arm64, including agent sessions, local task memory, launchd plist generation, local `serve`/`connect` with login Keychain, and the macOS test suite (2,378 Rust tests across 63 active suites, strict Clippy, and 94 web tests; 15 Linux Secret Service suites are Linux-only). Connecting to a real remote server over HTTPS, `launchctl` reboot login, and second-account isolation have not been tried. |
+| Linux, Intel or AMD | Full S23 verification passed, including the CLI, server and embedded Web App. |
+| Linux, ARM | Earlier verification passed on Debian 12. S23 native execution remains unverified. |
+| macOS, Apple silicon | Native verification passed on 2026-12-31. The S21 Darwin-targeted import check passed. S23 native execution, remote HTTPS and reboot login remain unverified. |
 | macOS, Intel | Not tested yet |
 | Windows | Not supported in this release |
-| Server and web app | Work. Tested with two people's computers and a real browser on one machine, not yet on a public server. |
-
-The current audit ran on Linux x86-64. Native Apple silicon macOS was verified on 2026-12-31; Linux ARM and Intel macOS still need verification against the current candidate.
+| Server and web app | S23 rehearsed four disposable workstation homes over loopback and checked Chrome with Orca on Linux. A public-server run remains unverified. |
 
 ## Find out more
 
@@ -136,6 +134,7 @@ The current audit ran on Linux x86-64. Native Apple silicon macOS was verified o
 |---|---|
 | Learn Postquay step by step | [Guide](docs/guide/index.html) |
 | Run a server, back up, update or hand over work | [Operator reference](docs/guide/operator-reference.html) |
+| Set up a fleet across repositories | [HTML fleet playbook](docs/guide/multi-repo-fleet-playbook.html) |
 | Understand the design in depth | [Architecture](docs/system.md), [agent integration](docs/agents.md), and [sign-in and the web app](docs/hld/17-keys-and-web-app.md) |
 | See implementation and test evidence | [Implementation notes](docs/implementation-notes.md) |
 | See what blocks a release | [Release decision](docs/release/RELEASE_DECISION.md) |

@@ -190,13 +190,13 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 
 <section id="install">
 <h2>Install</h2>
-<p>Postquay runs on macOS 12 or newer and on Linux. Windows is not supported in this release. Install the same executable on the shared server host and each agent workstation. For local-only messaging, install it only on the computer running the agents. Until signed release artifacts are published, build from this repository.</p>
+<p>Postquay runs on macOS 12 or newer and on Linux. Windows is not supported in this release. Install the same executable on the shared server host and each agent workstation. For local-only messaging, install it only on the computer running the agents. The GitHub source build is available while signed binary artifacts await publication.</p>
 <h3>1. Get the build tools</h3>
 <p>Install <b>Rust</b> from rustup.rs. You also need a C compiler. On a Mac, run <code>xcode-select --install</code>. On Debian or Ubuntu, install <code>build-essential</code>.</p>
 <h3>2. Build and install</h3>
-<p>Run this in the repository folder. The first build can take ten minutes or so.</p>
-<pre class="cmd">cargo install --path . --locked</pre>
-<p><code>--path .</code> builds the repository in your current directory. <code>--locked</code> uses the versions in <code>Cargo.lock</code>. Cargo normally puts the executable in <code>~/.cargo/bin</code>.</p>
+<p>Run this on each machine that needs Postquay. The first build can take several minutes.</p>
+<pre class="cmd">cargo install --git https://github.com/tensorbee/postquay.git --tag s23 --locked</pre>
+<p><code>--tag s23</code> selects the reviewed source and <code>--locked</code> uses its dependency versions. For an existing checkout, run <code>cargo install --path . --locked</code> in the repository root. Cargo normally puts the executable in <code>~/.cargo/bin</code>.</p>
 <h3>3. Check that it works</h3>
 <pre class="cmd">postquay --version</pre>
 <p>You should see <code>postquay 0.1.0</code>. If the command is not found, open a new terminal window.</p>
@@ -267,6 +267,9 @@ postquay task resume --id TASK_ID --json</pre>
 <pre class="cmd">postquay run claude</pre>
 <p>Ask your agent to save important decisions and completed checks using Postquay. Pass it the task ID or ask it to list the tasks so you can choose one. After a restart, launch the other agent with <code>postquay run codex</code> and ask it to resume that ID. Launch a new approved session after the local service restarts.</p>
 <p>Compare the saved work with the checkout status. If HEAD moved, a file reference is missing or the checkout is dirty, verify the relevant check again before using its result. Git supplies the code and its changes. Postquay supplies the brief and saved updates.</p>
+<p>To preview a focused briefing, run this in the bound checkout. It puts the goal, blockers and evidence ahead of progress. Use the normal resume command for the broader timeline.</p>
+<pre class="cmd">postquay task resume --id TASK_ID --focused --preview --json</pre>
+<p>Codex and Claude Code can also read a selected task at startup with a workstation hook. <a href="operator-reference.html#startup-briefing">Startup briefing setup</a></p>
 
 <h3>Optional turn checkpoints</h3>
 <p>Save important work immediately. If you opt in to a compatible Stop hook in Claude Code or Codex, a short progress summary staged by the agent can also save when a turn ends normally. Check the last saved update after an interruption. A staged summary waiting for Stop can be lost. If the hook reports a failed checkpoint, ask your agent to save the update explicitly. See the <a href="operator-reference.html#local-task-memory">operator setup and pause controls</a>.</p>
@@ -495,7 +498,7 @@ postquay service inspect</pre>
 <pre class="cmd">postquay here --project PROJECT --role ROLE --harness codex --yes
 postquay run codex</pre>
 <p>Replace <code>PROJECT</code> with the fleet name and <code>ROLE</code> with this checkout's assigned role. <code>--harness codex</code> selects the Codex integration and <code>--yes</code> accepts the setup defaults. <code>run codex</code> starts Codex with the approved local session. The agent can then read the brief with <code>agent brief --format json</code> or wait for events with <code>agent wait --heartbeat 30s --timeout 120 --json</code>. That wait sends a heartbeat every 30 seconds, ends after 120 seconds without a result, and uses JSON output.</p>
-<p>Open <strong>Fleet</strong> from <code>postquay web</code> to check who is working, send a status, and review action approvals. The operator can promote an available deputy when the current coordinator goes offline. Roles keep their mailboxes, locks and shared history on the server.</p>
+<p>Open <strong>Fleet</strong> from <code>postquay web</code> and choose the project with <strong>Switch project</strong>. Use <strong>Chat with coordinator</strong> and <strong>Ask for status</strong> to save a request. If the send is uncertain, choose <strong>Retry request</strong> in the same tab. <strong>Pending work</strong> leads to reviews and action approvals. The operator can promote a configured deputy when the coordinator goes offline. Roles keep their mailboxes, locks and shared history on the server. Workstations launch their own harnesses, and normal coordinator messaging needs no topic subscriptions.</p>
 <p>Before editing the same repository as another role, register your changes with <code class="cmd">postquay agent sync-check --from-git --json</code>. To move an existing role to another workstation, open the new checkout after joining the same server and claim the role there.</p>
 <pre class="cmd">postquay role claim ROLE --project PROJECT --force-handover --harness claude-code --json</pre>
 <p>See the <a href="operator-reference.html#fleet-pilot">operator reference</a> for coordination, allocation and approvals, and the <a href="multi-repo-fleet-playbook.html">five-repo pilot</a> for the staged rehearsal.</p>
@@ -620,12 +623,12 @@ cargo uninstall postquay</pre>
 <h2>What is ready today</h2>
 <p>This is version 0.1.0. It has not been released.</p>
 <table><tbody>
-<tr><td>Linux on Intel or AMD</td><td>Works. The full test suite was recorded as passing.</td></tr>
-<tr><td>Linux on ARM</td><td>Works. The full test suite passes on Debian 12.</td></tr>
-<tr><td>macOS on Apple silicon</td><td>Works, including agent sessions. The full test suite passes. Connecting a Mac to a real remote server has not been tried.</td></tr>
+<tr><td>Linux on Intel or AMD</td><td>The full S23 verification passed.</td></tr>
+<tr><td>Linux on ARM</td><td>Earlier verification passed on Debian 12. S23 native execution remains unverified.</td></tr>
+<tr><td>macOS on Apple silicon</td><td>Earlier native verification passed on 2026-12-31. S23 native execution and remote HTTPS remain unverified.</td></tr>
 <tr><td>macOS on Intel</td><td>Not tested yet</td></tr>
-<tr><td>Server and web app</td><td>Work. Tested with two people’s computers and a real browser on one machine, not yet on a public server.</td></tr>
-<tr><td>One-command installer and self-update</td><td>Written and tested on a local copy. The download address is not live yet.</td></tr>
+<tr><td>Server and web app</td><td>S23 exercised four disposable workstation homes on loopback and checked Chrome with Orca on Linux. A public-server run remains unverified.</td></tr>
+<tr><td>Installation and self-update</td><td>Build from the GitHub source tag. Signed binary installation and self-update were tested locally and await publication.</td></tr>
 </tbody></table>
 </section>
 </main>
