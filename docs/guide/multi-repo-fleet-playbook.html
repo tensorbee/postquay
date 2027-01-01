@@ -251,7 +251,7 @@ cd /work/acme-val      &amp;&amp; postquay here --project clinical-imaging --rol
 <section id="step-c--start-the-project-conversation" class="level3">
 <h3>Step C — Start the project conversation</h3>
 <ol>
-<li><strong>Project operator, on your workstation.</strong> Open the Web App, select the project under <strong>Fleet</strong>, and open <strong>Chat with coordinator</strong>. Use <strong>Ask for status</strong> to save a request. <strong>Project status</strong> shows recorded fleet facts alongside their observation time.</li>
+<li><strong>Project operator, on your workstation.</strong> Open the Web App, open <strong>Fleet</strong>, then choose the project with <strong>Switch project</strong>, and open <strong>Chat with coordinator</strong>. Use <strong>Ask for status</strong> to save a request. <strong>Project status</strong> shows recorded fleet facts alongside their observation time.</li>
 <li><strong>Coordinator, in the bound checkout.</strong> Start the existing harness from Step B. Read operator requests through <code>postquay_coordinator</code> or <code>postquay agent coordinator inbox --json</code>. Acknowledge the request when you take it up and reply with the available evidence.</li>
 <li><strong>Other roles, in their approved sessions.</strong> Use <code>postquay_broker</code> with <code>action: ask</code> to ask the coordinator to contact a role. The coordinator forwards the question and relays the answer. Read it with <code>postquay agent broker inbox --json</code>. An offline coordinator leaves the request waiting for the returning holder or a deputy.</li>
 <li><strong>Project operator.</strong> Use <strong>Send project instruction</strong> to send to selected roles or the whole project. Check the resolved audience and final text in <strong>Preview instruction</strong>. Use <strong>Confirm and send</strong> to publish and view the receipt.</li>
@@ -418,7 +418,7 @@ postquay role claim build --project clinical-imaging --force-handover \
 <li><strong>Orphaned locks:</strong> Any branch hold (for example <code>acme-app:main HELD</code>) held by the offline coordinator shows <code>holder_offline</code> in the Web App and <code>postquay lock list</code>; the replacement coordinator clears it only after verifying worktree state via <code>postquay lock reclaim --force --reason "..."</code>.</li>
 </ul></li>
 </ol>
-<p>Open <strong>Fleet</strong> in the Web App and select the project. <strong>Chat with coordinator</strong> keeps the saved request visible while the coordinator is offline. After promotion, the successor finds it in the coordinator inbox. Acknowledgement and reply show who actually acted. Use <strong>Send project instruction</strong> to preview a role audience, confirm the exact send and inspect its receipt.</p>
+<p>Open <strong>Fleet</strong> in the Web App and choose the project with <strong>Switch project</strong>. <strong>Chat with coordinator</strong> keeps the saved request visible while the coordinator is offline. After promotion, the successor finds it in the coordinator inbox. Acknowledgement and reply show who actually acted. After an uncertain send, use <strong>Retry request</strong> in this tab to recover the original request. Use <strong>Send project instruction</strong> to preview a role audience, confirm the exact send and inspect its receipt.</p>
 </section>
 <section id="drill-d--phased-cutover-from-a-legacy-share" class="level3">
 <h3>Drill D — Phased Cutover from a Legacy Share</h3>
