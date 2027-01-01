@@ -434,6 +434,7 @@ pub(crate) fn cockpit_snapshot(
             .ok_or(AuthError::Internal)?
             .remove("worktree_path");
     }
+    view["observed_at"] = json!(rfc3339_utc(now));
     view["can_manage"] = json!(can_manage);
     view["can_send"] = json!(can_manage && membership);
     view["coordinator"] = current

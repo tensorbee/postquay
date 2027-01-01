@@ -99,7 +99,7 @@ export function messageOf(error: unknown): string {
 
 /** The server said this person may not see it, rather than failing to answer. */
 export function isWithdrawn(error: unknown): boolean {
-  return error instanceof ApiError && (error.code === 'not_found' || error.code === 'forbidden')
+  return error instanceof ApiError && ['not_found', 'forbidden', 'passkey_required'].includes(error.code)
 }
 
 /**

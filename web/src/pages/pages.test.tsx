@@ -1800,3 +1800,59 @@ test('fleet cockpit exposes scoped controls and preserves guardrails in the send
   expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Search' })).toBeTruthy()
 })
+
+test('coordinator chat keeps an uncertain request and shows real acknowledgement and reply', async () => {
+  const time = '2026-01-01T00:00:00Z'
+  const project = {
+    project: 'fixture', observed_at: time, can_manage: true, can_send: true,
+    coordinator: { role: 'lead', status: 'offline', coordinator_revision: 2, offline_since: time },
+    roles: [], topics: [], deputies: [], approvals: [], locks: [],
+    decisions: { project: [], channel: [] },
+  }
+  const request = {
+    request_id: 'request-1', author: { name: 'Operator' }, subject: 'Project status',
+    body: 'What is the current project status? Include blockers and work that needs an operator.',
+    saved_at: time, state: 'saved',
+  }
+  let delivered = false
+  answers['GET /fleet'] = () => ({ projects: ['fixture'] })
+  answers['GET /fleet/fixture'] = () => project
+  answers['GET /fleet/fixture/conversation'] = () => ({
+    requests: delivered ? [{
+      ...request, state: 'replied',
+      acknowledged: { author: { name: 'Previous lead', role: 'lead' }, recorded_at: time, body: '' },
+      reply: { author: { name: 'Current member\u202e', role: 'deputy' }, recorded_at: time, body: 'Fixture is blocked on a review.' },
+    }] : [request],
+    has_more: false,
+  })
+  answers['POST /fleet/fixture/conversation'] = () => {
+    if (!delivered) {
+      delivered = true
+      throw new TypeError('connection dropped after commit')
+    }
+    return { request, replayed: true }
+  }
+  render(<Fleet me={me} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Chat with coordinator' }))
+  const composer = screen.getByRole('textbox', { name: 'Message to the project coordinator' }) as HTMLTextAreaElement
+  expect(document.activeElement).toBe(composer)
+  expect(await screen.findByText('Waiting for coordinator')).toBeTruthy()
+  fireEvent.change(composer, { target: { value: `AKIA${'Q'.repeat(16)}` } })
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send to coordinator' }).disabled).toBe(true)
+  expect(asked).not.toContain('POST /fleet/fixture/conversation')
+  fireEvent.change(composer, { target: { value: '' } })
+  press('Ask for status')
+  expect(await screen.findByRole('button', { name: 'Retry request' })).toBeTruthy()
+  expect(composer.readOnly).toBe(true)
+  expect(composer.value).toBe(request.body)
+  press('Hide coordinator chat')
+  press('Chat with coordinator')
+  expect(composer.value).toBe(request.body)
+  press('Retry request')
+  expect(await screen.findByText('Fixture is blocked on a review.')).toBeTruthy()
+  expect(screen.getByText('Acknowledged by Previous lead (lead)', { exact: false })).toBeTruthy()
+  expect(screen.getByText('Reply from Current member (deputy)', { exact: false })).toBeTruthy()
+  expect(JSON.parse(sent[0]!)).toEqual(JSON.parse(sent[1]!))
+  expect(screen.getByText('from fleet records.', { exact: false })).toBeTruthy()
+  await isAccessible()
+})

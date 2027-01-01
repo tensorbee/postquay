@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { CoordinatorChat } from '@/components/coordinator-chat'
 import { Copy } from '@/components/copy'
 import { Link } from '@/components/link'
 import { Page } from '@/components/layout'
@@ -22,6 +23,7 @@ type Role = {
 }
 type View = {
   project: string
+  observed_at?: string
   can_manage: boolean
   can_send: boolean
   coordinator: { role: string; status: string; coordinator_revision: number; offline_since: string | null } | null
@@ -58,6 +60,7 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
   const path = `/fleet/${encodeURIComponent(project)}`
   const { data, error, reload } = useData<View>(path)
   const promotion = useAction()
+  const [chatOpen, setChatOpen] = useState<boolean | null>(null)
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void reload()
@@ -91,6 +94,30 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
           </>
         ) : <p>No coordinator configured.</p>}
       </section>
+      {me.can_change && data.can_send ? (
+        <div className="grid min-w-0 gap-3">
+          <Button className="justify-self-start" aria-expanded={!!chatOpen}
+            aria-controls={chatOpen ? 'coordinator-chat' : undefined}
+            onClick={() => setChatOpen(!chatOpen)}>
+            {chatOpen ? 'Hide coordinator chat' : 'Chat with coordinator'}
+          </Button>
+          {chatOpen !== null ? (
+            <div hidden={!chatOpen}>
+              <CoordinatorChat path={path} project={project} coordinator={coordinator} open={chatOpen} />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <details className="min-w-0 rounded-control border border-edge p-4">
+        <summary className="cursor-pointer font-semibold">Project status</summary>
+        {data.observed_at ? <p className="mt-2">Observed <time dateTime={data.observed_at}>
+          {new Date(data.observed_at).toLocaleString()}
+        </time> from fleet records.</p> : null}
+        <p>{data.roles.length} registered roles · {data.locks.length} recorded locks{canManage ? ` · ${data.approvals.length} pending approvals` : null}</p>
+        {data.roles.filter(role => role.job).map(role => (
+          <p className="[overflow-wrap:anywhere]" key={role.role}>{stripBidi(role.role)} · {stripBidi(role.job?.label ?? '')}</p>
+        ))}
+      </details>
       <section aria-label="Roles" className="grid gap-3">
         <h2 className="font-semibold">Roles</h2>
         <div className="grid min-w-0 gap-3 sm:grid-cols-2 2xl:grid-cols-3">

@@ -110,3 +110,4 @@ Generated from done stories and completion records.
 | F-104 | Resume quality and recovery pilot | S21 | M | not measured | 2027-01-01 |
 | F-105 | Guided first message and setup diagnostics | S22 | M | not measured | 2027-01-01 |
 | F-106 | Durable coordinator conversation and handover | S22 | L | not measured | 2027-01-01 |
+| F-107 | Chat with coordinator and request project status | S22 | M | not measured | 2027-01-01 |
