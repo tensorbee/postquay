@@ -63,11 +63,49 @@ pub(super) fn route(args: &[String], project_command: bool) -> Route {
     Route::Fleet(options)
 }
 
+pub(super) fn policy_route(args: &[String]) -> Route {
+    let Some((action, args)) = args.split_first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    let Ok((positionals, mut flags, switches)) =
+        parse_command_args(args, &["profile", "project"], &["stdin", "json"])
+    else {
+        return Route::Failure(ErrorBody::invalid_request());
+    };
+    let project = flags.remove("project");
+    if action != "set"
+        || !positionals.is_empty()
+        || !switches.contains("stdin")
+        || project
+            .as_deref()
+            .is_some_and(|name| !crate::names::is_valid_short_name(name))
+    {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    Route::Fleet(Options {
+        project,
+        profile: flags.remove("profile"),
+        action: json!({"action": "content_policy_set"}),
+    })
+}
+
 pub(super) fn run(options: Options) -> ExitCode {
     run_fleet(options).unwrap_or_else(|exit| exit)
 }
 
 fn run_fleet(mut options: Options) -> Result<ExitCode, ExitCode> {
+    if options.action["action"] == "content_policy_set" {
+        let policy = stdin_payload().map_err(failure)?;
+        let rules: crate::content_guard::Rules = serde_json::from_value(policy)
+            .map_err(|_| failure(crate::content_guard::invalid_policy()))?;
+        rules.compile().map_err(failure)?;
+        onboard::ensure_service(false)?;
+        let profile = onboard::choose_profile(options.profile)?
+            .ok_or_else(|| failure(ErrorBody::unknown_profile()))?;
+        options.action["policy"] = json!(rules);
+        options.action["project"] = json!(options.project);
+        return Ok(service_result(service::fleet(&profile, options.action)));
+    }
     onboard::ensure_service(false)?;
     if options.project.is_none() {
         let (profile, project) = onboard::current_fleet()?.ok_or_else(|| {

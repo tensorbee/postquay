@@ -72,7 +72,9 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
     remove_claim_recovery_schema(&db);
-    db.execute_batch("DROP TRIGGER fleet_snapshot_sign_in_changed;
+    db.execute_batch("DROP TRIGGER content_policy_sign_in_changed;
+                 DROP TABLE channel_content_policy_snapshots;
+                 DROP TRIGGER fleet_snapshot_sign_in_changed;
                  DROP TABLE fleet_snapshots;
                  DROP TABLE review_receipts;
                  DROP TABLE review_events;
@@ -86,7 +88,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 33);
+    assert_eq!(version, 34);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -172,7 +174,9 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
         remove_claim_recovery_schema(&conn);
         conn.execute_batch(
-            "DROP TRIGGER fleet_snapshot_sign_in_changed;
+            "DROP TRIGGER content_policy_sign_in_changed;
+                 DROP TABLE channel_content_policy_snapshots;
+                 DROP TRIGGER fleet_snapshot_sign_in_changed;
                  DROP TABLE fleet_snapshots;
                  DROP TABLE review_receipts;
                  DROP TABLE review_events;

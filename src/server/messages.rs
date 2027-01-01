@@ -409,6 +409,14 @@ pub(crate) fn publish_in_transaction(
     }
     crate::server::sessions::require_heard(now, &last_seen)?;
 
+    let policy = crate::server::content_policy::channel_policy(
+        transaction,
+        &context.org.org_id,
+        &channel.channel_id,
+    )?;
+    policy.scan(crate::content_guard::Field::Subject, &input.subject, None)?;
+    policy.scan(crate::content_guard::Field::Body, &input.body, None)?;
+
     let (parent_id, thread_id, recipient_id) = if let Some(parent_id) = &input.reply_to {
         // The parent must be readable and its thread complete. A parent in
         // another channel is simply absent from this scoped lookup.

@@ -25,6 +25,7 @@ mod bindings;
 mod claims;
 mod cli;
 mod client;
+mod content_guard;
 mod contract;
 mod doctor;
 mod domain;

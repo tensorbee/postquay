@@ -94,7 +94,7 @@ pub(crate) fn require_project_channel_access(
     accessible.then_some(()).ok_or(AuthError::NotFound)
 }
 
-fn project_access(
+pub(crate) fn project_access(
     connection: &Connection,
     context: &AuthContext,
     project: &str,

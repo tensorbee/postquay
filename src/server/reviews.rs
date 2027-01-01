@@ -309,6 +309,12 @@ pub fn mutate(
             .zip(view["target"]["revision"]["head"].as_str())
             .is_some_and(|(head, target)| head.eq_ignore_ascii_case(target)),
     };
+    let policy = crate::server::content_policy::channel_policy(
+        &tx,
+        &context.org.org_id,
+        &channel.channel_id,
+    )?;
+    input.mutation.action.validate_content(&policy)?;
     let mut receipt =
         review::mutations::mutate(&tx, &actor, &input.mutation, &observation).map_err(error)?;
     let mut notice_result = None;

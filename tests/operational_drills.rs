@@ -423,7 +423,7 @@ fn send_payload(operation_id: &str, to: &str) -> Vec<u8> {
 
 fn write_large_file(path: &Path, size: u64) {
     let mut file = File::create(path).expect("create large file");
-    let block = vec![0x5au8; MIB];
+    let block = vec![0xa5u8; MIB];
     let mut written = 0u64;
     while written < size {
         let chunk = (size - written).min(block.len() as u64) as usize;
@@ -833,7 +833,7 @@ fn run_drill() {
         assert_eq!(
             value["data"]["state"].as_str(),
             Some("uploading"),
-            "{label}"
+            "{label}: {value}"
         );
     }
 

@@ -1011,6 +1011,7 @@ fn route(args: &[String], has_session: bool) -> Route {
             fleet_mobility::route(first, rest)
         }
         [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
+        [first, rest @ ..] if first == "policy" => fleet::policy_route(rest),
         [first, rest @ ..] if first == "project" => fleet::route(rest, true),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
         [first] if first == "run" => Route::Failure(ErrorBody::missing_command()),
@@ -5502,6 +5503,9 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Err(error) = crate::content_guard::Policy::default().message(&payload) {
+        return failure(error);
+    }
     let mut fields = payload.as_object().cloned().unwrap_or_default();
     if command == "send"
         && (fields.contains_key("topic")
@@ -6209,6 +6213,7 @@ All commands:
 
 Project fleets:
   postquay project create NAME --agent NAME [--profile NAME] [--json]
+  postquay policy set --stdin [--project NAME] [--profile NAME] [--json]
   postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
   postquay fleet [--project NAME] [--profile NAME] [--json]
   postquay role claim ROLE --project NAME [--force-handover] [--harness NAME]

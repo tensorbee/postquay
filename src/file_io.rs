@@ -27,7 +27,7 @@ const COPY_CHUNK: usize = 64 * 1024;
 /// is never buffered in memory (F-029 review, carried into F-030).
 pub const CACHE_CHUNK_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileFailure {
     /// The source changed between the stat/hash and the copy.
     Changed,
@@ -35,6 +35,7 @@ pub enum FileFailure {
     Unsupported,
     /// A missing, unreadable or unwritable path.
     Io,
+    Content(crate::content_guard::Violation),
 }
 
 /// The outcome of verifying a downloaded temp file on the file thread.
@@ -69,6 +70,13 @@ pub struct ChunkResult {
 /// The file operations the spool needs. The production implementation is
 /// `RealFs`; tests inject a fault implementation that fails or delays a copy
 /// without any environment-gated hook in the binary (ruling R1).
+#[derive(Clone, Debug)]
+pub struct AttachmentGuard {
+    pub policy: crate::content_guard::Policy,
+    pub name: String,
+    pub index: u32,
+}
+
 pub trait FileOps: Send + Sync {
     /// Stat, reject unsafe sources and return the size and modification time.
     /// Inspection never reads a byte, so a bound can be enforced before a copy
@@ -83,6 +91,16 @@ pub trait FileOps: Send + Sync {
         final_path: &Path,
         expected: &SourceInfo,
     ) -> Result<CopyResult, FileFailure>;
+    fn copy_guarded(
+        &self,
+        source: &Path,
+        temp: &Path,
+        final_path: &Path,
+        expected: &SourceInfo,
+        _guard: &AttachmentGuard,
+    ) -> Result<CopyResult, FileFailure> {
+        self.copy(source, temp, final_path, expected)
+    }
     fn remove(&self, path: &Path);
     fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure>;
     /// Read exactly `length` bytes at `offset` from a spool copy and hash them.
@@ -168,96 +186,18 @@ impl FileOps for RealFs {
         final_path: &Path,
         expected: &SourceInfo,
     ) -> Result<CopyResult, FileFailure> {
-        let before = std::fs::symlink_metadata(source).map_err(|_| FileFailure::Io)?;
-        if !before.file_type().is_file() {
-            return Err(FileFailure::Unsupported);
-        }
-        if before.len() != expected.size || before.modified().ok() != expected.mtime {
-            return Err(FileFailure::Changed);
-        }
-        let mut input = open_source_regular(source, &before, expected)?;
-        let opened = input.metadata().map_err(|_| FileFailure::Io)?;
-        let mut buffer = vec![0u8; COPY_CHUNK];
+        copy_snapshot(source, temp, final_path, expected, None)
+    }
 
-        // First read: hash the source exactly as it is now.
-        let mut source_hasher = Sha256::new();
-        let mut source_total = 0u64;
-        loop {
-            let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
-            if read == 0 {
-                break;
-            }
-            if is_stopping() {
-                return Err(FileFailure::Io);
-            }
-            source_total = source_total.saturating_add(read as u64);
-            if source_total > expected.size {
-                return Err(FileFailure::Changed);
-            }
-            source_hasher.update(&buffer[..read]);
-        }
-        if source_total != expected.size {
-            return Err(FileFailure::Changed);
-        }
-        let source_sha256 = format!("{:x}", source_hasher.finalize());
-
-        // Second read: copy the bytes while hashing what was copied.
-        input
-            .seek(SeekFrom::Start(0))
-            .map_err(|_| FileFailure::Io)?;
-        let mut output = create_private(temp).map_err(|_| FileFailure::Io)?;
-        let mut copied_hasher = Sha256::new();
-        let mut total = 0u64;
-        loop {
-            let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
-            if read == 0 {
-                break;
-            }
-            if is_stopping() {
-                let _ = std::fs::remove_file(temp);
-                return Err(FileFailure::Io);
-            }
-            total = total.saturating_add(read as u64);
-            if total > expected.size {
-                let _ = std::fs::remove_file(temp);
-                return Err(FileFailure::Changed);
-            }
-            copied_hasher.update(&buffer[..read]);
-            output
-                .write_all(&buffer[..read])
-                .map_err(|_| FileFailure::Io)?;
-        }
-        let copied_sha256 = format!("{:x}", copied_hasher.finalize());
-        output.flush().map_err(|_| FileFailure::Io)?;
-        output.sync_all().map_err(|_| FileFailure::Io)?;
-        drop(output);
-
-        std::fs::rename(temp, final_path).map_err(|_| FileFailure::Io)?;
-        if let Some(parent) = final_path.parent()
-            && fsync_dir(parent).is_err()
-        {
-            let _ = std::fs::remove_file(final_path);
-            return Err(FileFailure::Io);
-        }
-
-        // Re-stat after the durable rename: a source that changed while it was
-        // being snapshotted must never leave a committed reference.
-        let after = std::fs::symlink_metadata(source).map_err(|_| FileFailure::Io)?;
-        if !after.file_type().is_file()
-            || !same_file_identity(&opened, &after)
-            || after.len() != expected.size
-            || after.modified().ok() != expected.mtime
-            || total != expected.size
-            || source_sha256 != copied_sha256
-        {
-            let _ = std::fs::remove_file(final_path);
-            return Err(FileFailure::Changed);
-        }
-
-        Ok(CopyResult {
-            size: total,
-            sha256: copied_sha256,
-        })
+    fn copy_guarded(
+        &self,
+        source: &Path,
+        temp: &Path,
+        final_path: &Path,
+        expected: &SourceInfo,
+        guard: &AttachmentGuard,
+    ) -> Result<CopyResult, FileFailure> {
+        copy_snapshot(source, temp, final_path, expected, Some(guard))
     }
 
     fn read_chunk(
@@ -415,6 +355,31 @@ pub fn read_source_bounded(
 /// Open an attachment source without following symlinks or blocking on a FIFO
 /// and verify via `fstat` that the opened descriptor matches the pre-open stat
 /// (LC38B-002).
+pub fn read_small_regular(
+    path: &Path,
+    before: &std::fs::Metadata,
+    limit: u64,
+) -> Result<Vec<u8>, FileFailure> {
+    if !before.is_file() || before.len() > limit {
+        return Err(FileFailure::Unsupported);
+    }
+    let expected = SourceInfo {
+        canonical: path.to_path_buf(),
+        size: before.len(),
+        mtime: before.modified().ok(),
+    };
+    let input = open_source_regular(path, before, &expected)?;
+    let mut bytes = Vec::with_capacity(expected.size as usize);
+    input
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FileFailure::Io)?;
+    if bytes.len() as u64 != expected.size {
+        return Err(FileFailure::Changed);
+    }
+    Ok(bytes)
+}
+
 fn open_source_regular(
     source: &Path,
     before: &std::fs::Metadata,
@@ -473,6 +438,132 @@ fn create_private(path: &Path) -> std::io::Result<File> {
 }
 
 /// Create a cache directory owner-only. Cache directories are never shared.
+fn copy_snapshot(
+    source: &Path,
+    temp: &Path,
+    final_path: &Path,
+    expected: &SourceInfo,
+    guard: Option<&AttachmentGuard>,
+) -> Result<CopyResult, FileFailure> {
+    let before = std::fs::symlink_metadata(source).map_err(|_| FileFailure::Io)?;
+    if !before.file_type().is_file() {
+        return Err(FileFailure::Unsupported);
+    }
+    if before.len() != expected.size || before.modified().ok() != expected.mtime {
+        return Err(FileFailure::Changed);
+    }
+    let mut input = open_source_regular(source, &before, expected)?;
+    let opened = input.metadata().map_err(|_| FileFailure::Io)?;
+    let mut buffer = vec![0u8; COPY_CHUNK];
+
+    // First read: hash the source exactly as it is now.
+    let mut source_hasher = Sha256::new();
+    let mut source_total = 0u64;
+    let mut chunks = Vec::new();
+    let mut text = Vec::new();
+    loop {
+        let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
+        if read == 0 {
+            break;
+        }
+        if is_stopping() {
+            return Err(FileFailure::Io);
+        }
+        source_total = source_total.saturating_add(read as u64);
+        if source_total > expected.size {
+            return Err(FileFailure::Changed);
+        }
+        source_hasher.update(&buffer[..read]);
+        if guard.is_some() {
+            chunks.push((read, Sha256::digest(&buffer[..read])));
+            let left = crate::content_guard::MAX_TEXT_BYTES.saturating_sub(text.len());
+            text.extend_from_slice(&buffer[..read.min(left)]);
+        }
+    }
+    if source_total != expected.size {
+        return Err(FileFailure::Changed);
+    }
+    if let Some(guard) = guard {
+        guard
+            .policy
+            .attachment_chunk(&guard.name, &text, guard.index, 0, expected.size)
+            .map_err(FileFailure::Content)?;
+    }
+    let source_sha256 = format!("{:x}", source_hasher.finalize());
+
+    // Second read: copy the bytes while hashing what was copied.
+    input
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| FileFailure::Io)?;
+    let mut output = create_private(temp).map_err(|_| FileFailure::Io)?;
+    let mut copied_hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut verified = chunks.into_iter();
+    loop {
+        let read = if guard.is_some() {
+            let Some((length, digest)) = verified.next() else {
+                break;
+            };
+            if input.read_exact(&mut buffer[..length]).is_err()
+                || Sha256::digest(&buffer[..length]) != digest
+            {
+                let _ = std::fs::remove_file(temp);
+                return Err(FileFailure::Changed);
+            }
+            length
+        } else {
+            input.read(&mut buffer).map_err(|_| FileFailure::Io)?
+        };
+        if read == 0 {
+            break;
+        }
+        if is_stopping() {
+            let _ = std::fs::remove_file(temp);
+            return Err(FileFailure::Io);
+        }
+        total = total.saturating_add(read as u64);
+        if total > expected.size {
+            let _ = std::fs::remove_file(temp);
+            return Err(FileFailure::Changed);
+        }
+        copied_hasher.update(&buffer[..read]);
+        output
+            .write_all(&buffer[..read])
+            .map_err(|_| FileFailure::Io)?;
+    }
+    let copied_sha256 = format!("{:x}", copied_hasher.finalize());
+    output.flush().map_err(|_| FileFailure::Io)?;
+    output.sync_all().map_err(|_| FileFailure::Io)?;
+    drop(output);
+
+    std::fs::rename(temp, final_path).map_err(|_| FileFailure::Io)?;
+    if let Some(parent) = final_path.parent()
+        && fsync_dir(parent).is_err()
+    {
+        let _ = std::fs::remove_file(final_path);
+        return Err(FileFailure::Io);
+    }
+
+    // Re-stat after the durable rename: a source that changed while it was
+    // being snapshotted must never leave a committed reference.
+    let after = std::fs::symlink_metadata(source).map_err(|_| FileFailure::Io)?;
+    if !after.file_type().is_file()
+        || !same_file_identity(&opened, &after)
+        || after.len() != expected.size
+        || after.modified().ok() != expected.mtime
+        || total != expected.size
+        || source_sha256 != copied_sha256
+    {
+        let _ = std::fs::remove_file(final_path);
+        return Err(FileFailure::Changed);
+    }
+
+    Ok(CopyResult {
+        size: total,
+        sha256: copied_sha256,
+    })
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -508,6 +599,7 @@ enum Job {
         expected: SourceInfo,
         /// Held by a copy for an import until it is done.
         place: Option<ImportPlace>,
+        guard: Option<AttachmentGuard>,
         reply: Sender<Result<CopyResult, FileFailure>>,
     },
     Remove {
@@ -604,9 +696,19 @@ impl FilePool {
                                     final_path,
                                     expected,
                                     place,
+                                    guard,
                                     reply,
                                 }) => {
-                                    let copied = ops.copy(&source, &temp, &final_path, &expected);
+                                    let copied = match guard {
+                                        Some(guard) => ops.copy_guarded(
+                                            &source,
+                                            &temp,
+                                            &final_path,
+                                            &expected,
+                                            &guard,
+                                        ),
+                                        None => ops.copy(&source, &temp, &final_path, &expected),
+                                    };
                                     drop(place);
                                     let _ = reply.send(copied);
                                 }
@@ -682,6 +784,7 @@ impl FilePool {
         Ok(receiver)
     }
 
+    #[cfg(test)]
     pub fn copy(
         &self,
         source: &Path,
@@ -689,7 +792,24 @@ impl FilePool {
         final_path: &Path,
         expected: &SourceInfo,
     ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
-        self.submit_copy(source, temp, final_path, expected, None)
+        self.submit_copy(source, temp, final_path, expected, None, None)
+    }
+
+    pub fn copy_for_attachment(
+        &self,
+        temp: &Path,
+        final_path: &Path,
+        source: &SourceInfo,
+        guard: AttachmentGuard,
+    ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
+        self.submit_copy(
+            &source.canonical,
+            temp,
+            final_path,
+            source,
+            None,
+            Some(guard),
+        )
     }
 
     /// A copy for an import, which has many. `Busy` when as many as may run
@@ -705,7 +825,7 @@ impl FilePool {
         if self.import_copies.fetch_add(1, Ordering::SeqCst) >= IMPORT_COPIES {
             return Err(SubmitError::Busy);
         }
-        self.submit_copy(source, temp, final_path, expected, Some(place))
+        self.submit_copy(source, temp, final_path, expected, Some(place), None)
     }
 
     /// Every place for copies of imports, until they are dropped.
@@ -725,6 +845,7 @@ impl FilePool {
         final_path: &Path,
         expected: &SourceInfo,
         place: Option<ImportPlace>,
+        guard: Option<AttachmentGuard>,
     ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
         let (reply, receiver) = channel();
         self.sender()
@@ -734,6 +855,7 @@ impl FilePool {
                 final_path: final_path.to_path_buf(),
                 expected: expected.clone(),
                 place,
+                guard,
                 reply,
             })
             .map_err(|error| match error {

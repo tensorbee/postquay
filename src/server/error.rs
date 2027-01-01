@@ -18,6 +18,8 @@ const MAX_NAMED_ITEMS: usize = 500;
 pub enum AuthError {
     InvalidRequest,
     InvalidPayload,
+    InvalidContentPolicy,
+    ContentPolicyRejected(crate::content_guard::Violation),
     InvalidToken,
     TokenExpired,
     RefreshReuse,
@@ -258,6 +260,8 @@ impl AuthError {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::InvalidPayload => "invalid_payload",
+            Self::InvalidContentPolicy => "content_policy_invalid",
+            Self::ContentPolicyRejected(_) => "content_policy_rejected",
             Self::InvalidToken => "invalid_token",
             Self::TokenExpired => "token_expired",
             Self::RefreshReuse => "refresh_reuse",
@@ -360,6 +364,8 @@ impl AuthError {
 
     pub fn status(&self) -> StatusCode {
         match self {
+            Self::ContentPolicyRejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::InvalidContentPolicy => StatusCode::BAD_REQUEST,
             Self::InvalidRequest
             | Self::InvalidPayload
             | Self::InvalidName
@@ -467,6 +473,10 @@ impl AuthError {
 
     pub fn description(&self) -> &'static str {
         match self {
+            Self::ContentPolicyRejected(_) => "This content was refused by the pre-send policy.",
+            Self::InvalidContentPolicy => {
+                "The content policy contains an invalid rule or exceeds its limits."
+            }
             Self::InvalidRequest => "The request is invalid.",
             Self::InvalidPayload => {
                 "The request payload is invalid or contains unsupported fields."
@@ -688,6 +698,9 @@ impl IntoResponse for AuthError {
             }
         });
         match &self {
+            Self::ContentPolicyRejected(violation) => {
+                body["error"]["details"] = violation.details();
+            }
             Self::ApprovalRequired(request) => {
                 body["approval_id"] = json!(request.approval_id);
             }

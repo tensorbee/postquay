@@ -931,6 +931,10 @@ pub(super) fn run(
         }
         Operation::TopicSend { fence, post } => {
             validate_fence(&tx, context, id, &fence, restore)?;
+            let policy =
+                crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
+            policy.scan(crate::content_guard::Field::Subject, &post.subject, None)?;
+            policy.scan(crate::content_guard::Field::Body, &post.body, None)?;
             activity::publish(&tx, id, &fence.role, post, now)?
         }
         Operation::TopicRead { fence, message_id } => {

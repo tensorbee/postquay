@@ -228,8 +228,8 @@ pub(crate) struct TopicPost {
     operation_id: String,
     kind: Option<String>,
     #[serde(default)]
-    subject: String,
-    body: String,
+    pub(super) subject: String,
+    pub(super) body: String,
     #[serde(default)]
     blocking: bool,
     priority: Option<String>,

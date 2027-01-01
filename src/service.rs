@@ -756,6 +756,7 @@ fn daemon_loop(
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
     let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
+    let mut pending_content: Vec<PendingContent> = Vec::new();
     let mut pending_review_observations: Vec<PendingReviewObservation> = Vec::new();
     let mut pending_local_history: Option<PendingLocalHistory> = None;
     let mut pending_local_trim: Option<PendingLocalTrim> = None;
@@ -1551,6 +1552,7 @@ fn daemon_loop(
             && pending_uploads.iter().all(PendingUpload::resting)
             && pending_hydrations.is_empty()
             && pending_checksums.is_empty()
+            && pending_content.is_empty()
             && pending_review_observations.is_empty()
             && pending_local_history.is_none()
             && pending_local_trim.is_none()
@@ -1576,35 +1578,181 @@ fn daemon_loop(
                 answer(connection, limit_response(envelope));
             }
         }
+        let mut verified_content = None;
+        let mut content_ready = None;
+        pending_content.retain_mut(|entry| {
+            if entry
+                .call
+                .as_ref()
+                .is_some_and(|call| call.connection.is_gone())
+            {
+                return false;
+            }
+            if content_ready.is_some() {
+                return true;
+            }
+            let result = match entry.reply.try_recv() {
+                Ok(report) if !workers.has_newer(&entry.profile_id, entry.reply.sign_in()) => {
+                    match report.outcome {
+                        WorkerOutcome::ContentPolicy(value) => {
+                            verify_content_snapshot(journal.connection(), entry, value)
+                        }
+                        WorkerOutcome::Failed(WorkerFailure::Unavailable) => {
+                            offline_content(journal.connection(), entry)
+                        }
+                        WorkerOutcome::Failed(error) => {
+                            Err(remote_failure_body(&error, RemoteFailureClass::Command))
+                        }
+                        _ => Err(crate::content_guard::unavailable_policy()),
+                    }
+                }
+                Err(TryRecvError::Empty) if Instant::now() < entry.deadline => return true,
+                _ => Err(crate::content_guard::unavailable_policy()),
+            };
+            if let Some(call) = entry.call.take() {
+                match result {
+                    Ok(policy) => {
+                        verified_content = Some((entry.channel_id.clone(), policy));
+                        content_ready = Some(call);
+                    }
+                    Err(error) => answer(call.connection, failure(entry.request_id.clone(), error)),
+                }
+            }
+            false
+        });
         let mut ready = None;
-        for index in 0..pending_checksums.len() {
+        for index in 0..if content_ready.is_some() {
+            0
+        } else {
+            pending_checksums.len()
+        } {
             if pending_checksums[index].poll(files) {
                 ready = Some(pending_checksums.remove(index));
                 break;
             }
         }
+        sync_runtime.checksums.clear();
+        sync_runtime.checksum_deadline = None;
         let next = match ready {
             Some(PendingChecksums {
                 value,
                 connection: Some(connection),
                 done,
                 deadline,
+                checked_content,
                 ..
             }) if !connection.is_gone() => {
                 sync_runtime.checksums = done;
                 sync_runtime.checksum_deadline = Some(deadline);
+                verified_content = checked_content;
                 Ok(Call {
                     connection,
                     request: Ok(value),
                 })
             }
-            _ => connection_rx.recv_timeout(wait),
+            _ => content_ready.map_or_else(|| connection_rx.recv_timeout(wait), Ok),
         };
         match next {
             Ok(Call {
                 connection,
                 request,
             }) => {
+                let mut content_policy = crate::content_guard::Policy::default();
+                if let Ok(value) = &request {
+                    match outbound_content(value, journal, sessions) {
+                        Err(error) => {
+                            answer(connection, failure(content_request_id(value), error));
+                            continue;
+                        }
+                        Ok(Some((context, mut policy))) => {
+                            if let (Some(profile_id), Some(channel_id)) = (
+                                context.profile_id.as_ref(),
+                                context.remote_channel_id.as_ref(),
+                            ) {
+                                if let Some((verified_channel, verified)) = verified_content.take()
+                                    && &verified_channel == channel_id
+                                {
+                                    policy.extend(verified);
+                                } else {
+                                    let request_id = content_request_id(value);
+                                    let queue = matches!(
+                                        value["command"].as_str(),
+                                        Some("send" | "reply" | "resolve")
+                                    );
+                                    let consent = if queue {
+                                        match may_wait(journal, &context, &payload(value)) {
+                                            Ok(consent) => consent,
+                                            Err(error) => {
+                                                answer(connection, failure(request_id, error));
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if queue
+                                        && !profile_sendable(
+                                            journal.connection(),
+                                            profiles,
+                                            sync_runtime,
+                                            profile_id,
+                                        )
+                                    {
+                                        let result = if consent {
+                                            cached_content_policy(
+                                                journal.connection(),
+                                                profile_id,
+                                                channel_id,
+                                            )
+                                        } else {
+                                            Err(send_unavailable_without_consent())
+                                        };
+                                        match result {
+                                            Ok(cached) => policy.extend(cached),
+                                            Err(error) => {
+                                                answer(connection, failure(request_id, error));
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        let reply = if pending_content.len() < MAX_PENDING_REMOTE {
+                                            submit_content_policy(
+                                                journal, profiles, workers, profile_id, channel_id,
+                                            )
+                                        } else {
+                                            Err(service_busy())
+                                        };
+                                        match reply {
+                                            Ok(reply) => pending_content.push(PendingContent {
+                                                call: Some(Call {
+                                                    connection,
+                                                    request,
+                                                }),
+                                                reply,
+                                                profile_id: profile_id.clone(),
+                                                channel_id: channel_id.clone(),
+                                                request_id,
+                                                consent,
+                                                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                                            }),
+                                            Err(error) => {
+                                                answer(connection, failure(request_id, error))
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Err(error) = policy.message(content_payload(value)) {
+                                answer(connection, failure(content_request_id(value), error));
+                                continue;
+                            }
+                            content_policy = policy;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                sync_runtime.outbound_content_policy = content_policy;
                 let result = handle_request(
                     request,
                     journal,
@@ -1622,8 +1770,7 @@ fn daemon_loop(
                     Some(legacy),
                     &active_imports,
                 );
-                sync_runtime.checksums.clear();
-                sync_runtime.checksum_deadline = None;
+                let checked_policy = std::mem::take(&mut sync_runtime.outbound_content_policy);
                 match result {
                     DispatchResult::DeferredLocalHistory(plan) => {
                         let request_id = plan.request_id().to_owned();
@@ -1683,6 +1830,13 @@ fn daemon_loop(
                             let envelope = failure(checksums.request_id.clone(), service_busy());
                             answer(connection, limit_response(envelope));
                         } else {
+                            if let Ok(Some((context, _))) =
+                                outbound_content(&checksums.value, journal, sessions)
+                            {
+                                checksums.checked_content = context
+                                    .remote_channel_id
+                                    .map(|channel| (channel, checked_policy));
+                            }
                             checksums.connection = Some(connection);
                             pending_checksums.push(*checksums);
                         }
@@ -2042,6 +2196,138 @@ fn give_up(journal: &mut Journal, sync_runtime: &mut SyncRuntime, deferred: &Def
         }
         kind => settle_unanswered(journal, sync_runtime, kind, &deferred.replies),
     }
+}
+
+struct PendingContent {
+    call: Option<Call>,
+    reply: WorkerReply,
+    profile_id: String,
+    channel_id: String,
+    request_id: String,
+    consent: bool,
+    deadline: Instant,
+}
+
+fn submit_content_policy(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    profile: &str,
+    channel: &str,
+) -> Result<WorkerReply, ErrorBody> {
+    worker_profile(journal, profiles, workers, profile)?;
+    workers
+        .submit(
+            profile,
+            WorkerRequest::ContentPolicy(json!({
+                "action": "get", "channel_id": channel,
+            })),
+        )
+        .ok_or_else(crate::content_guard::unavailable_policy)
+}
+
+fn verify_content_snapshot(
+    db: &rusqlite::Connection,
+    pending: &PendingContent,
+    value: Value,
+) -> Result<crate::content_guard::Policy, ErrorBody> {
+    let rules: crate::content_guard::ScopedRules =
+        serde_json::from_value(value).map_err(|_| crate::content_guard::invalid_policy())?;
+    let policy = rules.compile()?;
+    let json = serde_json::to_string(&rules).map_err(|_| crate::content_guard::invalid_policy())?;
+    db.execute(
+        "INSERT INTO channel_content_policy_snapshots
+            (profile_id, remote_channel_id, sign_in, rules_json, verified_at)
+         SELECT profile_id, ?2, credential_ref, ?3, ?4
+           FROM profiles WHERE profile_id = ?1 AND desired_state = 'signed_in'
+             AND credential_ref IS NOT NULL AND observed_state NOT IN ('logged_out', 'reauth_required')
+         ON CONFLICT(profile_id, remote_channel_id) DO UPDATE SET
+            sign_in = excluded.sign_in, rules_json = excluded.rules_json, verified_at = excluded.verified_at",
+        rusqlite::params![pending.profile_id, pending.channel_id, json, now_text()],
+    ).map_err(|_| bindings::journal_error())?;
+    Ok(policy)
+}
+
+fn cached_content_policy(
+    db: &rusqlite::Connection,
+    profile: &str,
+    channel: &str,
+) -> Result<crate::content_guard::Policy, ErrorBody> {
+    let rules: String = db.query_row(
+        "SELECT s.rules_json FROM channel_content_policy_snapshots s JOIN profiles p USING(profile_id)
+         WHERE s.profile_id = ?1 AND s.remote_channel_id = ?2
+           AND p.credential_ref = s.sign_in AND p.desired_state = 'signed_in'
+           AND p.observed_state NOT IN ('logged_out', 'reauth_required', 'locked')
+           AND julianday(s.verified_at) >= julianday('now', '-1 day')",
+        [profile, channel], |row| row.get(0),
+    ).optional().map_err(|_| bindings::journal_error())?
+        .ok_or_else(crate::content_guard::unavailable_policy)?;
+    serde_json::from_str::<crate::content_guard::ScopedRules>(&rules)
+        .map_err(|_| crate::content_guard::invalid_policy())?
+        .compile()
+}
+
+fn offline_content(
+    connection: &rusqlite::Connection,
+    entry: &PendingContent,
+) -> Result<crate::content_guard::Policy, ErrorBody> {
+    if entry.consent {
+        return cached_content_policy(connection, &entry.profile_id, &entry.channel_id);
+    }
+    let is_send = entry
+        .call
+        .as_ref()
+        .and_then(|call| call.request.as_ref().ok())
+        .and_then(|value| value["command"].as_str())
+        .is_some_and(|command| matches!(command, "send" | "reply" | "resolve"));
+    Err(if is_send {
+        send_unavailable_without_consent()
+    } else {
+        ErrorBody::remote_unavailable()
+    })
+}
+
+fn content_payload(value: &Value) -> &Value {
+    match value["command"].as_str() {
+        Some("fleet_agent") => &value["operation"]["post"],
+        Some("review_mutate") => &value["input"]["action"],
+        _ => value,
+    }
+}
+
+fn content_request_id(value: &Value) -> String {
+    value["request_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(|id| id.to_string())
+        .unwrap_or_else(domain::request_id)
+}
+
+fn outbound_content(
+    value: &Value,
+    journal: &Journal,
+    sessions: &mut Sessions,
+) -> Result<Option<(bindings::Context, crate::content_guard::Policy)>, ErrorBody> {
+    if value["version"].as_u64() != Some(PROTOCOL_VERSION)
+        || value["request_id"]
+            .as_str()
+            .is_none_or(|id| Uuid::parse_str(id).is_err())
+    {
+        return Ok(None);
+    }
+    let command = match value["command"].as_str() {
+        Some(command @ ("send" | "reply" | "resolve")) => command,
+        Some("fleet_agent") if value["operation"]["kind"] == "topic_send" => "send",
+        Some("review_mutate") => "review_write",
+        _ => return Ok(None),
+    };
+    let Some(token) = value["session"].as_str() else {
+        return Ok(None);
+    };
+    let (context, grant) = authorize_session(sessions, token, journal, command)?;
+    let policy = crate::content_guard::workspace(Path::new(&grant.root))?;
+    policy.message(content_payload(value))?;
+    Ok(Some((context, policy)))
 }
 
 /// One local command: what it asks, and where its answer goes.
@@ -4562,6 +4848,7 @@ struct PendingAttach {
     command: AttachCommand,
     fields: Map<String, Value>,
     names: Vec<String>,
+    content_policy: crate::content_guard::Policy,
     candidates: Vec<spool::Candidate>,
     spool_ids: Vec<String>,
     phase: AttachPhase,
@@ -4672,12 +4959,18 @@ impl PendingAttach {
                 let copy_results: Vec<Option<Result<CopyResult, FileFailure>>> =
                     (0..sources.len()).map(|_| None).collect();
                 let mut submit_failed = false;
-                for (spool_id, source) in self.spool_ids.iter().zip(sources.iter()) {
-                    match files.copy(
-                        &source.canonical,
+                for (index, (spool_id, source)) in
+                    self.spool_ids.iter().zip(sources.iter()).enumerate()
+                {
+                    match files.copy_for_attachment(
                         &spool_dir.temp_path(spool_id),
                         &spool_dir.file_path(spool_id),
                         source,
+                        crate::file_io::AttachmentGuard {
+                            policy: self.content_policy.clone(),
+                            name: self.names[index].clone(),
+                            index: index as u32 + 1,
+                        },
                     ) {
                         Ok(receiver) => copy_receivers.push(Some(receiver)),
                         Err(_) => {
@@ -4749,6 +5042,7 @@ impl PendingAttach {
                         FileFailure::Changed => attachments::attachment_changed(),
                         FileFailure::Unsupported => attachments::invalid_name(),
                         FileFailure::Io => attachments::local_write_failed(),
+                        FileFailure::Content(violation) => violation.error(),
                     };
                     self.fail(journal, files, spool_dir, error);
                     return true;
@@ -6168,6 +6462,9 @@ impl PendingUpload {
                     agent_id: self.agent_id.clone(),
                     upload_id,
                     offset,
+                    manifest_index: entry.manifest_index as u32,
+                    name: entry.name.clone(),
+                    size_bytes: entry.size_bytes,
                     bytes: chunk_bytes,
                 };
                 if let Some(receiver) = workers.submit(&self.profile_id, request) {
@@ -7232,6 +7529,7 @@ type ChecksumAnswer = Receiver<Result<(u64, String), FileFailure>>;
 /// reads the files while the service thread keeps answering, then the same
 /// request runs again with the results. Nothing has changed before that.
 struct PendingChecksums {
+    checked_content: Option<(String, crate::content_guard::Policy)>,
     request_id: String,
     deadline: Instant,
     value: Value,
@@ -7244,6 +7542,7 @@ struct PendingChecksums {
 impl PendingChecksums {
     fn new(value: &Value, paths: Vec<PathBuf>, sync_runtime: &SyncRuntime) -> Self {
         Self {
+            checked_content: None,
             // The request was checked before it could need any file. Preserve
             // previously computed checksums and the original request deadline
             // across re-defers so missing files appearing mid-hash cannot loop
@@ -11487,6 +11786,7 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "send")?;
+                crate::content_guard::workspace(Path::new(&grant.root))?.message(value)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -11531,6 +11831,7 @@ fn dispatch_async(
                         fields,
                         paths,
                         names,
+                        sync_runtime.outbound_content_policy.clone(),
                         files,
                         sync_runtime.attachments_full,
                         profile_id,
@@ -11635,6 +11936,7 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "reply")?;
+                crate::content_guard::workspace(Path::new(&grant.root))?.message(value)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -11679,6 +11981,7 @@ fn dispatch_async(
                         fields,
                         paths,
                         names,
+                        sync_runtime.outbound_content_policy.clone(),
                         files,
                         sync_runtime.attachments_full,
                         profile_id,
@@ -11759,6 +12062,7 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "resolve")?;
+                crate::content_guard::workspace(Path::new(&grant.root))?.message(value)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -12804,7 +13108,8 @@ impl PendingIngest {
                     self.refuse(journal, legacy, "invalid_attachment_name");
                     return true;
                 }
-                Some(Err(FileFailure::Changed)) | Some(Err(FileFailure::Io)) | None => {
+                Some(Err(FileFailure::Changed | FileFailure::Io | FileFailure::Content(_)))
+                | None => {
                     self.release(journal, files, spool_dir);
                     record_legacy_error(journal, &self.channel_id, "io_error");
                     legacy.retry(&self.channel_id, vec![self.record.message_id.clone()]);
@@ -13223,7 +13528,7 @@ impl PendingImport {
                                 ));
                                 break;
                             }
-                            Some(Err(FileFailure::Io)) => {
+                            Some(Err(FileFailure::Io | FileFailure::Content(_))) => {
                                 copy_error = Some(service_busy());
                                 break;
                             }
@@ -14272,6 +14577,12 @@ fn remote_command(
             sessions,
             session_token,
         )),
+        "fleet" if value["input"]["operation"]["kind"] == "topic_send" => {
+            Some(DispatchResult::Reply(
+                failure(request_id.to_owned(), ErrorBody::session_required()),
+                false,
+            ))
+        }
         "fleet" => Some(fleet_command(value, request_id, journal, profiles, workers)),
         "web_link" => Some(web_link_command(
             value, request_id, journal, profiles, workers,
@@ -19587,6 +19898,9 @@ fn agent_fleet_command(
             "wait"
         };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
+        if action == "topic_send" {
+            crate::content_guard::workspace(Path::new(&grant.root))?.message(&operation["post"])?;
+        }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
         let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         if operation.get("fence").is_some()
@@ -19628,20 +19942,28 @@ fn fleet_command(
             &["version", "request_id", "command", "profile", "input"],
         )?;
         let input = value.get("input").ok_or_else(ErrorBody::invalid_payload)?;
-        let project = field(input, "project")?;
-        if !crate::names::is_valid_short_name(project) {
-            return Err(invalid_name());
-        }
         let action = field(input, "action")?;
-        if !matches!(
-            action,
+        let project = input["project"].as_str().unwrap_or_default();
+        let request = match action {
+            "content_policy_set" => {
+                let rules: crate::content_guard::Rules =
+                    serde_json::from_value(input["policy"].clone())
+                        .map_err(|_| crate::content_guard::invalid_policy())?;
+                rules.compile()?;
+                WorkerRequest::ContentPolicy(json!({
+                    "action": "set", "project": input["project"], "policy": rules,
+                }))
+            }
             "view" | "create" | "grant" | "attach" | "register" | "mobility"
-        ) {
-            return Err(invalid_request());
-        }
+                if crate::names::is_valid_short_name(project) =>
+            {
+                WorkerRequest::Fleet(input.clone())
+            }
+            _ => return Err(invalid_request()),
+        };
         let row = profile_access(journal, profiles, workers, field(value, "profile")?)?;
         let receiver = workers
-            .submit(&row.profile_id, WorkerRequest::Fleet(input.clone()))
+            .submit(&row.profile_id, request)
             .ok_or_else(ErrorBody::profile_offline)?;
         Ok(DeferredRemote {
             request_id: request_id.to_owned(),
@@ -19655,7 +19977,7 @@ fn fleet_command(
                 project: project.to_owned(),
                 view: action == "view",
                 attach: action == "attach",
-                mobility: action == "mobility",
+                mobility: matches!(action, "mobility" | "content_policy_set"),
             },
         })
     })();
@@ -19691,7 +20013,11 @@ fn settle_fleet(
         .ok_or_else(ErrorBody::reauth_required)?;
     let db = journal.connection();
     match outcome {
-        WorkerOutcome::Fleet(result) if mobility && result.is_object() => Ok(result),
+        WorkerOutcome::Fleet(result) | WorkerOutcome::ContentPolicy(result)
+            if mobility && result.is_object() =>
+        {
+            Ok(result)
+        }
         WorkerOutcome::Joined(membership) if attach && membership.name == project => {
             complete_join(journal, row, &membership)?;
             Ok(json!({"channel": membership.name, "agent": membership.agent_name}))
@@ -20609,6 +20935,22 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
         WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
         WorkerFailure::Locked => credential_store_unavailable(),
         WorkerFailure::Remote(refusal) => {
+            if refusal == "content_policy_rejected" {
+                return refusal
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.violation.as_ref())
+                    .map_or_else(
+                        || {
+                            ErrorBody::new(
+                                "content_policy_rejected",
+                                false,
+                                "This content was refused by the pre-send policy.",
+                            )
+                        },
+                        |v| v.error(),
+                    );
+            }
             let error = ErrorBody::invite_error(refusal);
             let Some(details) = &refusal.details else {
                 return error;
@@ -28997,6 +29339,7 @@ fn start_attachment(
     fields: Map<String, Value>,
     paths: Vec<String>,
     names: Vec<String>,
+    mut content_policy: crate::content_guard::Policy,
     files: &FilePool,
     full: bool,
     profile_id: Option<String>,
@@ -29007,6 +29350,19 @@ fn start_attachment(
     }
     let attribution = message_attribution(&grant);
     let root = PathBuf::from(&grant.root);
+    match crate::content_guard::workspace(&root) {
+        Ok(policy) => content_policy.extend(policy),
+        Err(error) => return DispatchResult::Reply(failure(request_id, error), false),
+    }
+    for (index, name) in names.iter().enumerate() {
+        if let Err(violation) = content_policy.scan(
+            crate::content_guard::Field::AttachmentName,
+            name,
+            Some(index as u32 + 1),
+        ) {
+            return DispatchResult::Reply(failure(request_id, violation.error()), false);
+        }
+    }
     let mut receivers: Vec<Option<Receiver<Result<SourceInfo, FileFailure>>>> =
         Vec::with_capacity(paths.len());
     for path in &paths {
@@ -29029,6 +29385,7 @@ fn start_attachment(
         command,
         fields,
         names,
+        content_policy,
         candidates: Vec::new(),
         spool_ids: Vec::new(),
         phase: AttachPhase::Inspect { receivers, results },
@@ -45947,6 +46304,7 @@ mod tests {
             }))
             .unwrap();
             let mut attach = PendingAttach {
+                content_policy: Default::default(),
                 request_id: Uuid::new_v4().to_string(),
                 connection: None,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -46403,6 +46761,7 @@ mod tests {
             fields.insert("body".into(), json!("hi"));
             fields.insert("allow_queue".into(), json!(true));
             let mut attach = PendingAttach {
+                content_policy: Default::default(),
                 request_id: Uuid::new_v4().to_string(),
                 connection: None,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -47534,6 +47893,7 @@ mod tests {
             fields.insert("operation_id".into(), json!(Uuid::new_v4().to_string()));
             fields.insert("body".into(), json!("hi"));
             let mut attach = PendingAttach {
+                content_policy: Default::default(),
                 request_id: Uuid::new_v4().to_string(),
                 connection: None,
                 deadline: Instant::now() + Duration::from_secs(10),

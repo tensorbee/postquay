@@ -15,6 +15,7 @@ pub mod auth;
 pub mod check;
 pub mod claims;
 pub mod config;
+mod content_policy;
 pub mod context;
 pub mod coordination;
 pub mod db;

@@ -66,6 +66,33 @@ pub enum Assessment {
     Waived,
 }
 
+impl Action {
+    pub(crate) fn validate_content(
+        &self,
+        policy: &crate::content_guard::Policy,
+    ) -> Result<(), crate::content_guard::Violation> {
+        use crate::content_guard::Field;
+        match self {
+            Self::Finding { summary, path, .. } => {
+                policy.scan(Field::Body, summary, None)?;
+                if let Some(path) = path {
+                    policy.scan(Field::Body, path, None)?;
+                }
+            }
+            Self::Assess { evidence, .. } | Self::Verdict { evidence, .. } => {
+                policy.scan(Field::Decision, evidence, None)?;
+            }
+            Self::Block { reason } => policy.scan(Field::Decision, reason, None)?,
+            Self::Rerequest { evidence, .. } => {
+                if let Some(evidence) = evidence {
+                    policy.scan(Field::Decision, evidence, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Observation<'a> {
     pub now: &'a str,
     pub origin_binding: Option<&'a str>,

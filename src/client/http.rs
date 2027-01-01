@@ -537,6 +537,21 @@ pub trait RemoteApi: Send + Sync {
     fn web_link(&self, _origin: &str, _access_token: &str) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn content_policy(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        // In-process implementations supply an empty synthetic tenant unless
+        // they exercise a configured policy. The HTTP client always queries it.
+        Ok(HttpResponse {
+            status: 200,
+            body: json!({"organisation": {}, "project": {}}),
+            retry_after: None,
+        })
+    }
+
     fn fleet(
         &self,
         _origin: &str,
@@ -1416,6 +1431,15 @@ impl RemoteApi for UreqRemoteApi {
             access_token,
             &json!({}),
         )
+    }
+
+    fn content_policy(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post_page(&format!("{origin}/v1/content-policy"), access_token, body)
     }
 
     fn fleet(

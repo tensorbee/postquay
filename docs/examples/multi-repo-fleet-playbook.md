@@ -55,7 +55,7 @@ postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
   postquay project create clinical-imaging --agent operator
   postquay project grant clinical-imaging ACCOUNT_ID
   ```
-- **Enable Pre-Send Secret & PHI Guardrails (`F-089`):** Configured at Organisation level and synced to every client so AWS account IDs, ARNs, private keys, tokens, internal IPs and PHI patterns are refused before leaving any workstation.
+- **Pre-send guardrails (`F-089`):** The daemon and server enforce built-in secret and PHI checks. An organisation administrator can add style rules with `postquay policy set --stdin` and a project owner can add stricter rules with `--project clinical-imaging`. The [policy guide](../hld/19-fleet-coordination.md#pre-send-security-secret-phi-and-style-guardrails) covers rule configuration and refusal details.
 - **Enable Outbound GitHub PR/CI Polling (`F-099`, optional — no public IP or Tailscale required):** Supply a read-only fine-grained GitHub token in `server.toml` pointing at the 5 repos. `postquay serve` polls `api.github.com` outbound with `ETag` every 30–60 s and posts PR open / CI green / CI red / PR merged events straight into `#releases`, waking `infra` without a 30-minute watchdog cron.
 
 ---

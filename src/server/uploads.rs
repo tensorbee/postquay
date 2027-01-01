@@ -79,6 +79,8 @@ pub struct ReservationResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadStatus {
     pub upload_id: String,
+    pub name: String,
+    pub manifest_index: u32,
     pub channel_id: String,
     pub offset: u64,
     pub size_bytes: u64,
@@ -137,6 +139,7 @@ struct UploadRow {
     generation: i64,
     message_id: String,
     name: String,
+    manifest_index: u32,
     size_bytes: u64,
     sha256: String,
     state: String,
@@ -263,11 +266,22 @@ pub fn reserve_with_limit(
         return Err(AuthError::StaleGeneration);
     }
 
+    crate::server::content_policy::channel_policy(
+        &transaction,
+        &context.org.org_id,
+        &channel.channel_id,
+    )?
+    .scan(
+        crate::content_guard::Field::AttachmentName,
+        &input.name,
+        Some(input.manifest_index as u32),
+    )?;
+
     // Idempotency on (channel, sender agent, operation, manifest index).
     let existing: Option<UploadRow> = transaction
         .query_row(
             "SELECT upload_id, channel_id, generation, message_id, name,
-                    size_bytes, sha256, state, durable_offset, blob_id, expires_at
+                    size_bytes, sha256, state, durable_offset, blob_id, expires_at, manifest_index
              FROM uploads
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
                AND manifest_index = ?4",
@@ -284,6 +298,7 @@ pub fn reserve_with_limit(
                     generation: row.get(2)?,
                     message_id: row.get(3)?,
                     name: row.get(4)?,
+                    manifest_index: row.get(11)?,
                     size_bytes: row.get::<_, i64>(5)? as u64,
                     sha256: row.get(6)?,
                     state: row.get(7)?,
@@ -537,7 +552,7 @@ fn load_owned(
         .query_row(
             "SELECT u.upload_id, u.channel_id, u.generation, u.message_id, u.name,
                     u.size_bytes, u.sha256, u.state, u.durable_offset, u.blob_id,
-                    u.expires_at
+                    u.expires_at, u.manifest_index
              FROM uploads u
              JOIN channels c ON c.channel_id = u.channel_id
              JOIN channel_agents a ON a.agent_id = u.sender_agent_id
@@ -553,6 +568,7 @@ fn load_owned(
                     generation: row.get(2)?,
                     message_id: row.get(3)?,
                     name: row.get(4)?,
+                    manifest_index: row.get(11)?,
                     size_bytes: row.get::<_, i64>(5)? as u64,
                     sha256: row.get(6)?,
                     state: row.get(7)?,
@@ -578,6 +594,8 @@ pub fn status(
     let row = load_owned(connection, context, upload_id)?;
     Ok(UploadStatus {
         upload_id: row.upload_id,
+        name: row.name,
+        manifest_index: row.manifest_index,
         channel_id: row.channel_id,
         offset: row.durable_offset,
         size_bytes: row.size_bytes,

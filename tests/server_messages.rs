@@ -2018,3 +2018,87 @@ fn shared_updates_keep_conflicting_briefs_and_reject_a_replaced_anchor() {
         6
     );
 }
+
+#[test]
+fn pre_send_policy_guards_publication_and_keeps_fixture_text_out_of_storage() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", "fixture-host"));
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().unwrap();
+    let session = create_session(
+        &server,
+        &token,
+        channel_id,
+        channel["agent_id"].as_str().unwrap(),
+    );
+    let session_id = session["session_id"].as_str().unwrap();
+    let (status, policy) = post(
+        server.address,
+        "/v1/content-policy",
+        &json!({"action": "set", "project": null, "policy": {
+            "rules": [{"id": "org-wording", "pattern": "retired[ ]wording", "field": "subject"}]
+        }}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{policy}");
+    let fixtures = [
+        ("aws-access-key", format!("AKIA{}", "Q".repeat(16))),
+        ("aws-account-id", "123456789012".into()),
+        (
+            "aws-arn",
+            "arn:aws:iam::123456789012:role/Disposable".into(),
+        ),
+        ("private-key", "-----BEGIN OPENSSH PRIVATE KEY-----".into()),
+        ("internal-ip", "10.72.64.28".into()),
+        ("clinical-identifier", "MRN: FIXTURE9898".into()),
+        ("org-wording", "retired wording".into()),
+    ];
+    let mut input = json!({
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "generation": 1,
+        "session_id": session_id,
+        "kind": "status",
+        "subject": "Synthetic check",
+        "body": "Synthetic body",
+    });
+    for (rule, fixture) in &fixtures {
+        let field = if *rule == "org-wording" {
+            "subject"
+        } else {
+            "body"
+        };
+        let reliable = input[field].clone();
+        input[field] = json!(format!("First line\n{fixture}"));
+        let (status, reply) = publish(&server, &token, channel_id, &input);
+        assert_eq!(status, 422, "{reply}");
+        assert_eq!(reply["error"]["code"], "content_policy_rejected");
+        assert_eq!(
+            reply["error"]["details"],
+            json!({
+                "rule_id": rule, "location": {"field": field, "line": 2}
+            })
+        );
+        assert!(!reply.to_string().contains(fixture));
+        input[field] = reliable;
+    }
+    assert_eq!(count(&server, "messages", channel_id), 0);
+    assert_eq!(count(&server, "message_receipts", channel_id), 0);
+    let (status, reply) = publish(&server, &token, channel_id, &input);
+    assert_eq!(status, 201, "{reply}");
+    let db = server.database();
+    let wal = db.with_file_name("server.sqlite3-wal");
+    let wal_bytes = std::fs::read(wal).unwrap_or_default();
+    let (_, logs, _directory) = server.stop_keep_directory();
+    let db_bytes = std::fs::read(db).unwrap();
+    for (_, fixture) in &fixtures {
+        assert!(!logs.contains(fixture));
+        for bytes in [&db_bytes, &wal_bytes] {
+            assert!(
+                !bytes
+                    .windows(fixture.len())
+                    .any(|window| window == fixture.as_bytes())
+            );
+        }
+    }
+}

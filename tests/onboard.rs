@@ -2617,3 +2617,148 @@ fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
     assert!(status.is_some_and(|exit| exit.success()));
     assert_eq!(wait(&build, "4", 4)["error"]["code"], "server_unreachable");
 }
+
+#[test]
+fn pre_send_policy_blocks_cli_and_daemon_before_queue_and_spool_writes() {
+    if !inside_disposable_keyring(
+        "pre_send_policy_blocks_cli_and_daemon_before_queue_and_spool_writes",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let home = Computer::new();
+    text(&home.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&home.run(&["project", "create", "guard-fleet", "--agent", "lead"]));
+    text(&home.run(&[
+        "here",
+        "--project",
+        "guard-fleet",
+        "--role",
+        "lead",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+
+    let set = |project: Option<&str>, pattern: &str, rule: &str| {
+        let mut args = vec!["policy", "set", "--stdin", "--json"];
+        if let Some(project) = project {
+            args.extend(["--project", project]);
+        }
+        text(
+            &home.run_in(
+                home.folder.path(),
+                &args,
+                &serde_json::json!({
+                    "rules": [{"id": rule, "pattern": pattern}]
+                })
+                .to_string(),
+            ),
+        );
+    };
+    set(None, "retired[ ]org[ ]phrase", "org-language");
+    set(
+        Some("guard-fleet"),
+        "retired[ ]project[ ]phrase",
+        "project-language",
+    );
+    let local = home.folder.path().join(".postquay");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("policy.toml"),
+        "[[rules]]\nid = 'workspace-language'\npattern = 'retired[ ]local[ ]phrase'\n",
+    )
+    .unwrap();
+
+    let marker = format!("AKIA{}", "W".repeat(16));
+    let attach = "synthetic.txt";
+    fs::write(
+        home.folder.path().join(attach),
+        format!("Report\n{marker}\n"),
+    )
+    .unwrap();
+    let run_send = |body: &str, attachment: Option<&str>| {
+        let mut args = vec![
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+        ];
+        if let Some(attachment) = attachment {
+            args.extend(["--attach", attachment]);
+        }
+        home.run_in(
+            home.folder.path(),
+            &args,
+            &serde_json::json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(), "kind": "status", "to": "*",
+                "subject": "Synthetic guard check", "body": body,
+            })
+            .to_string(),
+        )
+    };
+    for (body, attachment, rule, field) in [
+        (marker.as_str(), None, "aws-access-key", "body"),
+        ("retired org phrase", None, "org-language", "body"),
+        ("retired project phrase", None, "project-language", "body"),
+        ("retired local phrase", None, "workspace-language", "body"),
+        (
+            "Synthetic report",
+            Some(attach),
+            "aws-access-key",
+            "attachment",
+        ),
+    ] {
+        let output = run_send(body, attachment);
+        let response: Value = serde_json::from_slice(&output.stdout).expect("response JSON");
+        assert_eq!(output.status.code(), Some(2), "{response} {output:?}");
+        assert_eq!(response["error"]["code"], "content_policy_rejected");
+        assert_eq!(response["error"]["details"]["rule_id"], rule);
+        assert_eq!(response["error"]["details"]["location"]["field"], field);
+        assert!(
+            !output
+                .stdout
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+        );
+        assert!(
+            !output
+                .stderr
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+        );
+    }
+
+    let journal = rusqlite::Connection::open(home.home.path().join("journal.sqlite")).unwrap();
+    let pending: i64 = journal
+        .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+    let server_counts: (i64, i64) = server
+        .open_db()
+        .query_row(
+            "SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM uploads)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(server_counts, (0, 0));
+    fn assert_absent(dir: &Path, fixture: &[u8]) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                assert_absent(&entry.path(), fixture);
+            } else if kind.is_file() {
+                let bytes = fs::read(entry.path()).unwrap();
+                assert!(!bytes.windows(fixture.len()).any(|window| window == fixture));
+            }
+        }
+    }
+    assert_absent(home.home.path(), marker.as_bytes());
+    let (_, logs) = server.stop_gracefully();
+    assert!(!logs.contains(&marker));
+}

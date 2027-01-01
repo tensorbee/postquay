@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -69,6 +69,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (38, include_str!("schema/038_fleets.sql")),
     (39, include_str!("schema/039_fleet_mobility.sql")),
     (40, include_str!("schema/040_fleet_activity.sql")),
+    (41, include_str!("schema/041_content_policy.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -895,6 +896,21 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 41 {
+        for (table, key) in [
+            ("organisation_content_policies", "org_id"),
+            ("project_content_policies", "project_id"),
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+            for column in [key, "rules_json", "updated_at"] {
+                if !column_exists(connection, table, column)? {
+                    missing.push(format!("column {table}.{column}"));
+                }
             }
         }
     }

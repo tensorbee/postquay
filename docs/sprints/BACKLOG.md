@@ -94,7 +94,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-086 | Multi-repo project fleets and durable role leases | S17 | L | done | - | F-085, F-064 |
 | F-087 | Atomic cross-machine role handover and durable coordinator failover | S17 | L | done | - | F-086, F-034 |
 | F-088 | Universal wake-up bridge, active job telemetry and topic routing | S17 | M | done | - | F-087, F-049 |
-| F-089 | Pre-send security, secret, PHI and style guardrails | S17 | M | pending | - | F-086, F-028 |
+| F-089 | Pre-send security, secret, PHI and style guardrails | S17 | M | done | - | F-086, F-028 |
 | F-090 | Project pinned decisions ledger | S18 | M | pending | - | F-086, F-088 |
 | F-091 | Pending operational and deploy runbook checklist | S18 | S | pending | - | F-086, F-090 |
 | F-092 | Deterministic role briefing and explicit session handoffs | S18 | M | pending | - | F-087, F-088, F-090, F-091, F-075 |
