@@ -112,6 +112,13 @@ pub(crate) enum Operation {
         fence: Fence,
         job: activity::Job,
     },
+    Checklist {
+        fence: Fence,
+        input: super::checklist::Action,
+    },
+    Brief {
+        fence: Fence,
+    },
     LockList,
     LockAcquire {
         fence: Fence,
@@ -944,6 +951,14 @@ pub(super) fn run(
         Operation::Job { fence, job } => {
             validate_fence(&tx, context, id, &fence, restore)?;
             activity::job(&tx, id, &fence.role, job, now)?
+        }
+        Operation::Checklist { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            super::checklist::run(&tx, context, id, &fence.role, input, now)?
+        }
+        Operation::Brief { fence } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            super::checklist::briefing(&tx, id)?
         }
         Operation::Configure {
             role,

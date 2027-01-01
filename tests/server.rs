@@ -14,7 +14,7 @@ use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(15);
-const SERVER_SCHEMA: u64 = 42;
+const SERVER_SCHEMA: u64 = 43;
 
 /// A temporary directory that also satisfies the server's owner-only data
 /// directory requirement. `tempfile` uses the process umask, which may allow

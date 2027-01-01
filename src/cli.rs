@@ -335,6 +335,15 @@ enum Route {
         heartbeat_seconds: Option<u64>,
     },
     AgentFleet(Value),
+    AgentChecklist {
+        action: &'static str,
+        item: Option<String>,
+        all: bool,
+        after: i64,
+    },
+    AgentBrief {
+        markdown: bool,
+    },
     AgentDecision {
         action: Option<&'static str>,
         scope: Option<String>,
@@ -589,6 +598,38 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 }),
             ))
         }
+        Route::AgentChecklist {
+            action,
+            item,
+            all,
+            after,
+        } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            let mut input = if action == "list" {
+                json!({"all": all, "after": after})
+            } else {
+                match stdin_payload() {
+                    Ok(input)
+                        if input.get("action").is_none() && input.get("item_id").is_none() =>
+                    {
+                        input
+                    }
+                    Ok(_) => return failure(ErrorBody::invalid_payload()),
+                    Err(error) => return failure(error),
+                }
+            };
+            if let Some(item) = item {
+                input["item_id"] = json!(item);
+            }
+            input["action"] = json!(action);
+            service_result(service::fleet_agent(
+                session,
+                json!({"kind": "checklist", "input": input}),
+            ))
+        }
+        Route::AgentBrief { markdown } => agent_brief(session.as_deref(), markdown),
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -3600,7 +3641,62 @@ fn route_device(args: &[String]) -> Route {
     }
 }
 
+fn route_agent_checklist(args: &[String]) -> Route {
+    let Some((action, args)) = args.split_first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    let Ok((words, mut flags, switches)) =
+        parse_command_args(args, &["after"], &["all", "stdin", "json"])
+    else {
+        return Route::Failure(ErrorBody::invalid_request());
+    };
+    let (action, item) = match (action.as_str(), words.as_slice()) {
+        ("add", []) => ("add", None),
+        ("done", [item]) if crate::server::is_uuid(item) => ("done", Some(item.clone())),
+        ("list", []) => ("list", None),
+        _ => return Route::Failure(ErrorBody::invalid_request()),
+    };
+    let write = action != "list";
+    if !switches.contains("json")
+        || switches.contains("stdin") != write
+        || (write && (switches.contains("all") || flags.contains_key("after")))
+    {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    let after = match flags.remove("after").map(|n| n.parse::<i64>()).transpose() {
+        Ok(after) if after.is_none_or(|n| n >= 0) => after.unwrap_or_default(),
+        _ => return Route::Failure(ErrorBody::invalid_request()),
+    };
+    Route::AgentChecklist {
+        action,
+        item,
+        after,
+        all: switches.contains("all"),
+    }
+}
+
 fn route_agent(args: &[String]) -> Route {
+    match args.first().map(String::as_str) {
+        Some("checklist") => return route_agent_checklist(&args[1..]),
+        Some("brief") => {
+            return match parse_command_args(&args[1..], &["format"], &["json"]) {
+                Ok((words, mut flags, switches)) if words.is_empty() => {
+                    match flags.remove("format").as_deref() {
+                        Some("md") if !switches.contains("json") => {
+                            Route::AgentBrief { markdown: true }
+                        }
+                        Some("json") => Route::AgentBrief { markdown: false },
+                        None => Route::AgentBrief {
+                            markdown: !switches.contains("json"),
+                        },
+                        _ => Route::Failure(ErrorBody::invalid_request()),
+                    }
+                }
+                _ => Route::Failure(ErrorBody::invalid_request()),
+            };
+        }
+        _ => {}
+    }
     if let [verb, program, mode, ..] = args
         && verb == "antigravity-acp"
         && mode == "acp"
@@ -5651,6 +5747,36 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
     service_result(result)
 }
 
+fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
+    let Some(session) = session else {
+        return failure(no_session());
+    };
+    let result = service::fleet_agent(session, json!({"kind": "brief"}));
+    if !markdown {
+        return service_result(result);
+    }
+    match result {
+        Ok(envelope) if envelope["ok"] == true => {
+            println!("# Role briefing\n\n## Pending deploy actions");
+            if let Some(items) = envelope["data"]["pending_checklist"].as_array() {
+                for item in items {
+                    let id = shown(item["item_id"].as_str().unwrap_or_default());
+                    let title = shown(item["title"].as_str().unwrap_or_default());
+                    println!(
+                        "- {id} {}",
+                        title.split_whitespace().collect::<Vec<_>>().join(" ")
+                    );
+                }
+            }
+            if envelope["data"]["checklist_has_more"] == true {
+                println!("\nMore items are available through postquay agent checklist list.");
+            }
+            ExitCode::SUCCESS
+        }
+        result => service_result(result),
+    }
+}
+
 fn agent_inbox(
     session: Option<&str>,
     open: bool,
@@ -6858,7 +6984,11 @@ Project fleets:
   postquay agent context --json
   postquay agent decision pin --stdin [--scope channel|project] --json
   postquay agent decision supersede --stdin [--scope channel|project] --json
-  postquay agent decisions [--active] [--scope channel|project] [--after SEQ] --json Read the session binding plus the versioned
+  postquay agent decisions [--active] [--scope channel|project] [--after SEQ] --json
+  postquay agent checklist add --stdin --json
+  postquay agent checklist done ITEM_ID --stdin --json
+  postquay agent checklist list [--all] [--after SEQ] --json
+  postquay agent brief [--format md|json] Read the session binding plus the versioned
                                 capability block: protocol, commands, limits and
                                 features.
   postquay agent send --stdin --json [--attach PATH]...

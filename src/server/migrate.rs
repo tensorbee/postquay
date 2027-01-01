@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 42;
+pub const SCHEMA_VERSION: i64 = 43;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -71,6 +71,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (40, include_str!("schema/040_fleet_activity.sql")),
     (41, include_str!("schema/041_content_policy.sql")),
     (42, include_str!("schema/042_pinned_decisions.sql")),
+    (43, include_str!("schema/043_fleet_checklist.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -897,6 +898,19 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 43 {
+        for (kind, name) in [
+            ("table", "fleet_checklist_items"),
+            ("table", "fleet_checklist_receipts"),
+            ("index", "fleet_checklist_by_project"),
+            ("index", "fleet_checklist_pending"),
+            ("trigger", "fleet_checklist_completion_immutable"),
+        ] {
+            if !object_exists(connection, kind, name)? {
+                missing.push(format!("{kind} {name}"));
             }
         }
     }

@@ -2287,9 +2287,22 @@ fn offline_content(
     })
 }
 
+fn fleet_content_write(operation: &Value) -> bool {
+    match operation["kind"].as_str() {
+        Some("topic_send") => true,
+        Some("decisions" | "checklist") => operation["input"]["action"] != "list",
+        _ => false,
+    }
+}
+
 fn content_payload(value: &Value) -> &Value {
     match value["command"].as_str() {
-        Some("fleet_agent") if value["operation"]["kind"] == "decisions" => {
+        Some("fleet_agent")
+            if matches!(
+                value["operation"]["kind"].as_str(),
+                Some("decisions" | "checklist")
+            ) =>
+        {
             &value["operation"]["input"]
         }
         Some("fleet_agent") => &value["operation"]["post"],
@@ -2320,13 +2333,7 @@ fn outbound_content(
     }
     let command = match value["command"].as_str() {
         Some(command @ ("send" | "reply" | "resolve")) => command,
-        Some("fleet_agent")
-            if value["operation"]["kind"] == "topic_send"
-                || (value["operation"]["kind"] == "decisions"
-                    && value["operation"]["input"]["action"] != "list") =>
-        {
-            "send"
-        }
+        Some("fleet_agent") if fleet_content_write(&value["operation"]) => "send",
         Some("review_mutate") => "review_write",
         _ => return Ok(None),
     };
@@ -4482,6 +4489,7 @@ enum DeferredKind {
         row: ProfileRow,
         project: String,
         view: bool,
+        mutating: bool,
         attach: bool,
         mobility: bool,
     },
@@ -8576,7 +8584,7 @@ fn needs_a_remote_slot(
 fn changes_the_server(kind: &DeferredKind) -> bool {
     // Without a default, so that a new kind has to be decided.
     match kind {
-        DeferredKind::Fleet { view, .. } => !view,
+        DeferredKind::Fleet { mutating, .. } => *mutating,
         DeferredKind::Review { operation_id, .. } => operation_id.is_some(),
         DeferredKind::SharedTaskManage { action, .. } => {
             matches!(
@@ -14586,7 +14594,12 @@ fn remote_command(
             sessions,
             session_token,
         )),
-        "fleet" if value["input"]["operation"]["kind"] == "topic_send" => {
+        "fleet"
+            if matches!(
+                value["input"]["operation"]["kind"].as_str(),
+                Some("topic_send" | "checklist" | "brief")
+            ) =>
+        {
             Some(DispatchResult::Reply(
                 failure(request_id.to_owned(), ErrorBody::session_required()),
                 false,
@@ -19911,15 +19924,12 @@ fn agent_fleet_command(
         let operation = value
             .get("operation")
             .ok_or_else(ErrorBody::invalid_payload)?;
-        let action = field(operation, "kind")?;
-        let capability = if action == "topic_send" {
-            "send"
-        } else {
-            "wait"
-        };
+        let write = fleet_content_write(operation);
+        let capability = if write { "send" } else { "wait" };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
-        if action == "topic_send" {
-            crate::content_guard::workspace(Path::new(&grant.root))?.message(&operation["post"])?;
+        if write {
+            crate::content_guard::workspace(Path::new(&grant.root))?
+                .message(content_payload(value))?;
         }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
         let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
@@ -19933,6 +19943,8 @@ fn agent_fleet_command(
                     | "topic_subscribe"
                     | "topic_send"
                     | "topic_read"
+                    | "checklist"
+                    | "brief"
                     | "job"
             )
         {
@@ -20022,6 +20034,7 @@ fn agent_decision_command(
                 row,
                 project: String::new(),
                 view: false,
+                mutating: !listing,
                 attach: false,
                 mobility: true,
             },
@@ -20080,6 +20093,13 @@ fn fleet_command(
                 row,
                 project: project.to_owned(),
                 view: action == "view",
+                mutating: match (action, input["operation"]["kind"].as_str()) {
+                    ("view", _) | ("mobility", Some("brief")) => false,
+                    ("mobility", Some("checklist")) => {
+                        input["operation"]["input"]["action"] != "list"
+                    }
+                    _ => true,
+                },
                 attach: action == "attach",
                 mobility: matches!(action, "mobility" | "content_policy_set"),
             },
@@ -21839,6 +21859,7 @@ fn resolve_deferred(
             view,
             attach,
             mobility,
+            ..
         } => {
             if superseded[0] || sync_runtime.pending_logout.contains_key(&row.profile_id) {
                 return failure(request_id, ErrorBody::reauth_required());

@@ -109,6 +109,9 @@ Use `postquay agent wait --heartbeat 30s --timeout 120 --json` from the approved
 
 Pin an agreed ruling with `postquay agent decision pin --stdin --json`. Supply a JSON object with `decision` and `operation_id`, plus `source_thread` when the ruling came from a visible channel thread. Use `postquay agent decision supersede --stdin --json` with the new text, a fresh operation ID and the previous ID in `predecessor`. List current rulings with `postquay agent decisions --active --json`. A fleet-bound session uses project scope by default. Use `--scope channel` for a channel-only ruling. The full list retains previous rulings and provenance.
 
+
+Add a deploy action with `postquay agent checklist add --stdin --json`. Supply `title`, `operation_id` and an optional `merge_ref`. List actions still to do with `postquay agent checklist list --json` or read the pending actions in `postquay agent brief --format md`. After verifying an action, use `postquay agent checklist done ITEM_ID --stdin --json` with a fresh `operation_id` and the verification `evidence`. Use `checklist list --all` to include executed actions and their audit records.
+
 ---
 
 ## 4. Agent Instructions (Copy-Paste Role Prompts)

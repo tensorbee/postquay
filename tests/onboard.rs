@@ -2881,3 +2881,160 @@ fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
         .unwrap();
     assert_eq!(total, 3);
 }
+
+#[test]
+fn fleet_checklist_is_durable_and_briefing_excludes_executed_items() {
+    if !inside_disposable_keyring("fleet_checklist_is_durable_and_briefing_excludes_executed_items")
+    {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    server.pin_origin(&config);
+    let home = Computer::new();
+    text(&home.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&home.run(&["project", "create", "fixture-ops", "--agent", "operator"]));
+    text(&home.run(&[
+        "here",
+        "--project",
+        "fixture-ops",
+        "--role",
+        "operator",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+
+    let add = |title: &str, operation_id: &str| {
+        home.agent(
+        &["checklist", "add", "--stdin"],
+        &serde_json::json!({
+            "title": title, "merge_ref": "refs/heads/fixture-upgrade", "operation_id": operation_id,
+        }).to_string(),
+    )
+    };
+    let operation = uuid::Uuid::new_v4().to_string();
+    let drain = add("Pause the synthetic importer", &operation);
+    let replay = add("Pause the synthetic importer", &operation);
+    assert_eq!(replay["item_id"], drain["item_id"]);
+    assert_eq!(replay["replayed"], true);
+    let job = add(
+        "Verify the disposable queue",
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    let pending = home.agent(&["checklist", "list"], "")["items"].clone();
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(
+        home.agent(&["brief", "--format", "json"], "")["pending_checklist"],
+        pending
+    );
+
+    let server = server.restart();
+    wait_until_ready(server.address);
+    assert_eq!(home.agent(&["checklist", "list"], "")["items"], pending);
+    assert_eq!(
+        home.agent(&["brief", "--format", "json"], "")["pending_checklist"],
+        pending
+    );
+
+    let item = drain["item_id"].as_str().unwrap();
+    let evidence = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "evidence": "The synthetic importer recorded its pause.",
+    });
+    let done = home.agent(
+        &["checklist", "done", item, "--stdin"],
+        &evidence.to_string(),
+    );
+    assert_eq!(done["state"], "done");
+    let retried = home.agent(
+        &["checklist", "done", item, "--stdin"],
+        &evidence.to_string(),
+    );
+    assert_eq!(retried["replayed"], true);
+    let remaining = home.agent(&["checklist", "list"], "")["items"].clone();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["item_id"], job["item_id"]);
+    assert_eq!(
+        home.agent(&["brief", "--format", "json"], "")["pending_checklist"],
+        remaining
+    );
+    let markdown = text(&home.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "brief",
+        "--format",
+        "md",
+    ]));
+    assert!(markdown.contains("## Pending deploy actions"));
+    assert!(markdown.contains("Verify the disposable queue"));
+    assert!(!markdown.contains("Pause the synthetic importer"));
+    let history = home.agent(&["checklist", "list", "--all"], "");
+    assert_eq!(
+        history["items"][0]["execution"]["evidence"],
+        evidence["evidence"]
+    );
+    assert_eq!(history["items"][0]["execution"]["role"], "operator");
+    assert!(history["items"][0]["execution"]["account_id"].is_string());
+
+    let other = Computer::new();
+    text(&other.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&other.run(&["project", "create", "other-ops", "--agent", "operator"]));
+    text(&other.run(&[
+        "here",
+        "--project",
+        "other-ops",
+        "--role",
+        "operator",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let refused = other.run_in(other.folder.path(), &[
+        "run", env!("CARGO_BIN_EXE_postquay"), "agent", "checklist", "done",
+        job["item_id"].as_str().unwrap(), "--stdin", "--json",
+    ], &serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "evidence": "Synthetic cross-scope attempt",
+    }).to_string());
+    assert_eq!(error_code(&refused), "not_found");
+    assert_eq!(
+        other.agent(&["checklist", "list", "--all"], "")["items"],
+        serde_json::json!([])
+    );
+
+    let refused = home.run_in(
+        home.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "checklist",
+            "done",
+            job["item_id"].as_str().unwrap(),
+            "--stdin",
+            "--json",
+        ],
+        &serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "evidence": "MRN: SYNTHETIC7777",
+        })
+        .to_string(),
+    );
+    assert_eq!(error_code(&refused), "content_policy_rejected");
+    let counts: (i64, i64) = server
+        .open_db()
+        .query_row(
+            "SELECT count(*), sum(executed_at IS NOT NULL) FROM fleet_checklist_items",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 1));
+}

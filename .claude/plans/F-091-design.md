@@ -6,7 +6,7 @@ Implement [project deploy actions](../../docs/hld/19-fleet-coordination.md#conte
 
 ## Design
 
-Persist open items with an optional merge reference and retain immutable completion actor, time and verification note. A current authorised role adds or completes a row with a fenced transaction and scoped operation receipt. Complete an item exactly once. List pending items in project sequence.
+Persist open items with an optional merge reference and retain immutable completion actor, time and verification note. A current authorised role adds or completes a row with a fenced transaction and scoped operation receipt. Complete an item exactly once. List pending items in project sequence and include the same bounded result in the initial role briefing. F-092 adds the remaining briefing sections.
 
 Add CLI checklist add, done and list commands. Apply the F-089 policy to item text, merge metadata and completion notes before transmission and again before commit.
 

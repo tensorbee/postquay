@@ -248,6 +248,8 @@ impl Policy {
     pub fn message(&self, value: &Value) -> Result<(), ErrorBody> {
         for (key, field) in [
             ("subject", Field::Subject),
+            ("title", Field::Subject),
+            ("merge_ref", Field::Body),
             ("body", Field::Body),
             ("handoff", Field::Handoff),
             ("note", Field::Handoff),
