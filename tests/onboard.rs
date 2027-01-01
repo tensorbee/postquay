@@ -163,6 +163,12 @@ impl Computer {
     }
 
     fn memory_tool(&self, name: &str, arguments: Value) -> Value {
+        let (error, result) = self.mcp_tool(name, arguments);
+        assert!(!error, "{result}");
+        result
+    }
+
+    fn mcp_tool(&self, name: &str, arguments: Value) -> (bool, Value) {
         let messages = [
             serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -182,13 +188,16 @@ impl Computer {
         let response: Value = serde_json::from_str(output.lines().last().expect("MCP response"))
             .expect("MCP tool response");
         assert_eq!(response["id"], 2, "{response}");
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        serde_json::from_str(
+        let error = response["result"]["isError"]
+            .as_bool()
+            .expect("MCP result status");
+        let value = serde_json::from_str(
             response["result"]["content"][0]["text"]
                 .as_str()
                 .expect("tool content"),
         )
-        .expect("tool content object")
+        .expect("tool content object");
+        (error, value)
     }
 }
 
@@ -2761,4 +2770,703 @@ fn pre_send_policy_blocks_cli_and_daemon_before_queue_and_spool_writes() {
     assert_absent(home.home.path(), marker.as_bytes());
     let (_, logs) = server.stop_gracefully();
     assert!(!logs.contains(&marker));
+}
+
+#[test]
+fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
+    if !inside_disposable_keyring("pinned_decisions_keep_provenance_and_scope_through_supersession")
+    {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let home = Computer::new();
+    text(&home.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&home.run(&["project", "create", "fixture-decisions", "--agent", "lead"]));
+    text(&home.run(&[
+        "here",
+        "--project",
+        "fixture-decisions",
+        "--role",
+        "lead",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let announcement = home.agent(
+        &["send", "--stdin"],
+        &serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "kind": "status", "subject": "Synthetic policy",
+            "body": "Use the disposable checklist."
+        })
+        .to_string(),
+    );
+    let thread = announcement["message_id"].as_str().unwrap();
+    let pin_payload = serde_json::json!({
+        "decision": "Use the synthetic blue plan.",
+        "source_thread": thread,
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+    });
+    let pinned = home.agent(&["decision", "pin", "--stdin"], &pin_payload.to_string());
+    let retried = home.agent(&["decision", "pin", "--stdin"], &pin_payload.to_string());
+    assert_eq!(retried["decision_id"], pinned["decision_id"]);
+    assert_eq!(retried["replayed"], true);
+    let successor = home.agent(
+        &["decision", "supersede", "--stdin"],
+        &serde_json::json!({
+            "decision": "Use the synthetic green plan.",
+            "predecessor": pinned["decision_id"],
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string(),
+    );
+    let current = home.agent(&["decisions", "--active"], "");
+    assert_eq!(current["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        current["decisions"][0]["decision_id"],
+        successor["decision_id"]
+    );
+    assert_eq!(current["decisions"][0]["source"]["thread_id"], thread);
+    assert_eq!(current["decisions"][0]["author"]["label"], "lead");
+    let history = home.agent(&["decisions"], "");
+    assert_eq!(history["decisions"].as_array().unwrap().len(), 2);
+    assert_eq!(history["decisions"][0]["active"], false);
+    assert_eq!(
+        history["decisions"][1]["predecessor"],
+        pinned["decision_id"]
+    );
+    assert!(history["decisions"][0]["created_at"].is_string());
+    assert_eq!(
+        home.agent(&["decisions", "--scope", "channel"], "")["decisions"],
+        serde_json::json!([])
+    );
+    home.agent(
+        &["decision", "pin", "--stdin", "--scope", "channel"],
+        &serde_json::json!({
+            "decision": "Channel-only ruling.",
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        home.agent(&["decisions", "--active", "--scope", "channel"], "")["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        home.agent(&["decisions", "--active"], "")["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let blocked = home.run_in(
+        home.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "decision",
+            "pin",
+            "--stdin",
+            "--json",
+        ],
+        &serde_json::json!({
+            "decision": format!("AKIA{}", "Q".repeat(16)),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        })
+        .to_string(),
+    );
+    assert_eq!(error_code(&blocked), "content_policy_rejected");
+    let total: i64 = server
+        .open_db()
+        .query_row("SELECT count(*) FROM pinned_decisions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(total, 3);
+}
+
+#[test]
+fn fleet_checklist_is_durable_and_briefing_excludes_executed_items() {
+    if !inside_disposable_keyring("fleet_checklist_is_durable_and_briefing_excludes_executed_items")
+    {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    server.pin_origin(&config);
+    let home = Computer::new();
+    text(&home.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&home.run(&["project", "create", "fixture-ops", "--agent", "operator"]));
+    text(&home.run(&[
+        "here",
+        "--project",
+        "fixture-ops",
+        "--role",
+        "operator",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+
+    let add = |title: &str, operation_id: &str| {
+        home.agent(
+        &["checklist", "add", "--stdin"],
+        &serde_json::json!({
+            "title": title, "merge_ref": "refs/heads/fixture-upgrade", "operation_id": operation_id,
+        }).to_string(),
+    )
+    };
+    let operation = uuid::Uuid::new_v4().to_string();
+    let drain = add("Pause the synthetic importer", &operation);
+    let replay = add("Pause the synthetic importer", &operation);
+    assert_eq!(replay["item_id"], drain["item_id"]);
+    assert_eq!(replay["replayed"], true);
+    let job = add(
+        "Verify the disposable queue",
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    let pending = home.agent(&["checklist", "list"], "")["items"].clone();
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(
+        home.agent(&["brief", "--format", "json"], "")["pending_checklist"],
+        pending
+    );
+
+    let server = server.restart();
+    wait_until_ready(server.address);
+    assert_eq!(home.agent(&["checklist", "list"], "")["items"], pending);
+    assert_eq!(
+        home.agent(&["brief", "--format", "json"], "")["pending_checklist"],
+        pending
+    );
+
+    let item = drain["item_id"].as_str().unwrap();
+    let evidence = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "evidence": "The synthetic importer recorded its pause.",
+    });
+    let done = home.agent(
+        &["checklist", "done", item, "--stdin"],
+        &evidence.to_string(),
+    );
+    assert_eq!(done["state"], "done");
+    let retried = home.agent(
+        &["checklist", "done", item, "--stdin"],
+        &evidence.to_string(),
+    );
+    assert_eq!(retried["replayed"], true);
+    let remaining = home.agent(&["checklist", "list"], "")["items"].clone();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["item_id"], job["item_id"]);
+    assert_eq!(
+        home.agent(&["brief", "--format", "json"], "")["pending_checklist"],
+        remaining
+    );
+    let markdown = text(&home.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "brief",
+        "--format",
+        "md",
+    ]));
+    assert!(markdown.contains("## Pending deploy actions"));
+    assert!(markdown.contains("Verify the disposable queue"));
+    assert!(!markdown.contains("Pause the synthetic importer"));
+    let history = home.agent(&["checklist", "list", "--all"], "");
+    assert_eq!(
+        history["items"][0]["execution"]["evidence"],
+        evidence["evidence"]
+    );
+    assert_eq!(history["items"][0]["execution"]["role"], "operator");
+    assert!(history["items"][0]["execution"]["account_id"].is_string());
+
+    let other = Computer::new();
+    text(&other.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&other.run(&["project", "create", "other-ops", "--agent", "operator"]));
+    text(&other.run(&[
+        "here",
+        "--project",
+        "other-ops",
+        "--role",
+        "operator",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let refused = other.run_in(other.folder.path(), &[
+        "run", env!("CARGO_BIN_EXE_postquay"), "agent", "checklist", "done",
+        job["item_id"].as_str().unwrap(), "--stdin", "--json",
+    ], &serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "evidence": "Synthetic cross-scope attempt",
+    }).to_string());
+    assert_eq!(error_code(&refused), "not_found");
+    assert_eq!(
+        other.agent(&["checklist", "list", "--all"], "")["items"],
+        serde_json::json!([])
+    );
+
+    let refused = home.run_in(
+        home.folder.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "checklist",
+            "done",
+            job["item_id"].as_str().unwrap(),
+            "--stdin",
+            "--json",
+        ],
+        &serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "evidence": "MRN: SYNTHETIC7777",
+        })
+        .to_string(),
+    );
+    assert_eq!(error_code(&refused), "content_policy_rejected");
+    let counts: (i64, i64) = server
+        .open_db()
+        .query_row(
+            "SELECT count(*), sum(executed_at IS NOT NULL) FROM fleet_checklist_items",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 1));
+}
+
+#[test]
+fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
+    if !inside_disposable_keyring("role_brief_and_handoff_survive_restart_and_harness_rotation") {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    server.pin_origin(&config);
+    let lead = Computer::new();
+    let peer = Computer::new();
+    text(&lead.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&lead.run(&["project", "create", "fixture-brief", "--agent", "lead"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    text(&lead.run(&["project", "grant", "fixture-brief", &account]));
+    let here = |home: &Computer, role: &str, harness: &str| {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "fixture-brief",
+            "--role",
+            role,
+            "--harness",
+            harness,
+            "--yes",
+        ]));
+    };
+    here(&lead, "lead", "codex");
+    here(&peer, "build", "codex");
+    let send = |home: &Computer, to: &str, subject: &str| {
+        home.agent(
+        &["send", "--stdin"], &serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "kind": "question",
+            "to": to, "subject": subject, "body": "Review the synthetic build.", "requires_response": true,
+        }).to_string()
+    )
+    };
+    let outgoing = send(&lead, "build", "Outgoing fixture question");
+    let incoming = send(&peer, "lead", "Incoming fixture question");
+    text(&lead.run(&[
+        "topic",
+        "create",
+        "#brief-fixture",
+        "--project",
+        "fixture-brief",
+        "--json",
+    ]));
+    lead.agent(&["topic", "subscribe", "#brief-fixture"], "");
+    let fleet: Value = serde_json::from_str(&text(&peer.run(&["fleet", "--json"]))).unwrap();
+    let peer_repo = &fleet["data"]["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["role"] == "build")
+        .unwrap()["repo"];
+    let blocker = peer.agent(
+        &["send", "--stdin"],
+        &serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "kind": "status",
+            "to": "#brief-fixture", "subject": "Fixture blocker", "body": "Review deployment plan.",
+            "blocking": true, "priority": "high",
+            "git_ref": {"repo": peer_repo, "pr_url": "https://example.test/pull/57"},
+
+        })
+        .to_string(),
+    );
+    let decision = lead.agent(&["decision", "pin", "--stdin"], &serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "decision": "Use the synthetic blue build.",
+    }).to_string());
+    let action = lead.agent(&["checklist", "add", "--stdin"], &serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(), "title": "Check the synthetic deploy log",
+    }).to_string());
+    text(&lead.run(&["lock", "acquire", "branch/main", "--json"]));
+    lead.agent(
+        &[
+            "job",
+            "start",
+            "--label",
+            "synthetic-brief-build",
+            "--stage",
+            "checks",
+        ],
+        "",
+    );
+    let old = lead.agent(&["handoff", "--note", "First synthetic note."], "");
+    assert_eq!(old["version"], 1);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let handoff_args = [
+        "handoff",
+        "--note",
+        "Current synthetic handoff.",
+        "--operation-id",
+        &operation,
+    ];
+    let new = lead.agent(&handoff_args, "");
+    assert_eq!(new["version"], 2);
+    assert_eq!(lead.agent(&handoff_args, "")["replayed"], true);
+
+    let before = lead.agent(&["brief", "--format", "json"], "");
+    assert_eq!(
+        before["open_outbox"][0]["thread_id"],
+        outgoing["message_id"]
+    );
+    assert_eq!(before["open_inbox"][0]["thread_id"], incoming["message_id"]);
+    assert_eq!(before["blocking"][0]["message_id"], blocker["message_id"]);
+    assert_eq!(
+        before["recent_topics"][0]["git_ref"]["pr_url"],
+        "https://example.test/pull/57"
+    );
+    assert_eq!(
+        before["active_decisions"]["project"][0]["decision_id"],
+        decision["decision_id"]
+    );
+    assert_eq!(before["pending_checklist"][0]["item_id"], action["item_id"]);
+    assert_eq!(before["locks"][0]["key"], "branch/main");
+    assert_eq!(before["role"]["job"]["label"], "synthetic-brief-build");
+    assert_eq!(
+        before["latest_handoff"]["note"],
+        "Current synthetic handoff."
+    );
+    assert_eq!(before["recent_threads"].as_array().unwrap().len(), 2);
+
+    let server = server.restart();
+    wait_until_ready(server.address);
+    here(&lead, "lead", "claude-code");
+    let after = lead.agent(&["brief", "--format", "json"], "");
+    assert_eq!(before["role"]["harness"], "codex");
+    assert_eq!(after["role"]["harness"], "claude-code");
+    for key in [
+        "active_decisions",
+        "pending_checklist",
+        "latest_handoff",
+        "open_inbox",
+        "open_outbox",
+        "blocking",
+        "recent_threads",
+        "locks",
+    ] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    assert_eq!(after, lead.agent(&["brief", "--format", "json"], ""));
+    assert_eq!(
+        after,
+        lead.memory_tool("postquay_brief", serde_json::json!({}))
+    );
+    let peer_context = peer.agent(&["brief", "--format", "json"], "");
+    assert!(peer_context["latest_handoff"].is_null());
+    assert!(peer_context["blocking"].as_array().unwrap().is_empty());
+    let rendered = text(&lead.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "brief",
+        "--format",
+        "md",
+    ]));
+    for excerpt in [
+        "Incoming fixture question",
+        "Outgoing fixture question",
+        "Fixture blocker",
+        "Use the synthetic blue build.",
+        "Check the synthetic deploy log",
+        "branch/main",
+        "https://example.test/pull/57",
+        "Current synthetic handoff.",
+        "synthetic-brief-build",
+    ] {
+        assert!(rendered.contains(excerpt), "{excerpt}: {rendered}");
+    }
+    let refused = lead.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "handoff",
+        "--json",
+        "--note",
+        "MRN: SYNTHETIC0000",
+    ]);
+    assert_eq!(error_code(&refused), "content_policy_rejected");
+    let count: i64 = server
+        .open_db()
+        .query_row("SELECT count(*) FROM fleet_handoffs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn full_local_mcp_routes_tools_through_approved_fleet_sessions() {
+    use serde_json::json;
+
+    if !inside_disposable_keyring("full_local_mcp_routes_tools_through_approved_fleet_sessions") {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let lead = Computer::new();
+    let peer = Computer::new();
+    text(&lead.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&peer.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+    text(&lead.run(&["project", "create", "fixture-mcp", "--agent", "lead"]));
+    let account: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    text(&lead.run(&["project", "grant", "fixture-mcp", &account]));
+    for (home, role) in [(&lead, "lead"), (&peer, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "fixture-mcp",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    let id = || uuid::Uuid::new_v4().to_string();
+    let question = lead.memory_tool(
+        "postquay_send",
+        json!({
+            "to":"build","operation_id":id(),"kind":"question","subject":"MCP fixture",
+            "body":"Please check the synthetic report.","requires_response":true,
+        }),
+    );
+    let reply = peer.memory_tool("postquay_reply", json!({
+        "operation_id": id(),"parent_id":question["message_id"],"kind":"answer","body":"Can confirm the fixture.",
+    }));
+    assert!(reply["message_id"].is_string());
+    assert!(
+        lead.memory_tool("postquay_inbox", json!({"open":true}))
+            .is_object()
+    );
+
+    text(&lead.run(&[
+        "topic",
+        "create",
+        "#mcp-fixture",
+        "--project",
+        "fixture-mcp",
+        "--json",
+    ]));
+    peer.agent(&["topic", "subscribe", "#mcp-fixture"], "");
+    let sent = lead.memory_tool("postquay_send", json!({
+        "to":"#mcp-fixture","operation_id":id(),"kind":"status","subject":"Topic fixture","body":"Ready",
+    }));
+    assert_eq!(
+        peer.memory_tool("postquay_ack", json!({"seq":sent["seq"],"topic":true}))["acknowledged_seq"],
+        sent["seq"],
+    );
+
+    let handoff = lead.memory_tool(
+        "postquay_handoff",
+        json!({"note":"Resume the synthetic handoff."}),
+    );
+    assert_eq!(handoff["version"], 1);
+    let decision = lead.memory_tool(
+        "postquay_decisions",
+        json!({
+            "action":"pin","operation_id":id(),"decision":"Keep the synthetic role briefing.",
+        }),
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_decisions", json!({"action":"list","active":true}))["decisions"]
+            [0]["decision_id"],
+        decision["decision_id"]
+    );
+    let item = lead.memory_tool(
+        "postquay_checklist",
+        json!({
+            "action":"add","operation_id":id(),"title":"Check the synthetic fixture",
+        }),
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_checklist", json!({"action":"list"}))["items"][0]["item_id"],
+        item["item_id"]
+    );
+    assert_eq!(lead.memory_tool("postquay_checklist", json!({
+        "action":"done","operation_id":id(),"item_id":item["item_id"],"evidence":"Synthetic check passed.",
+    }))["state"], "done");
+    assert_eq!(
+        lead.memory_tool(
+            "postquay_lock",
+            json!({"action":"acquire","key":"branch/main"})
+        )["holder_role"],
+        "lead"
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_lock", json!({"action":"list"}))["locks"][0]["key"],
+        "branch/main"
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_job", json!({"action":"start","label":"fixture"}))["status"],
+        "building"
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_brief", json!({})),
+        lead.agent(&["brief", "--format", "json"], "")
+    );
+    assert_eq!(
+        lead.memory_tool("postquay_job", json!({"action":"finish","label":"fixture"}))["status"],
+        "finished"
+    );
+
+    for (tool, command, args) in [
+        (
+            "postquay_sync_check",
+            vec!["sync-check"],
+            json!({
+                "repo":"fixture","branch":"main","paths":["src/fixture.rs"],
+            }),
+        ),
+        (
+            "postquay_approval_request",
+            vec!["approval", "request"],
+            json!({
+                "operation_id":id(),"action_class":"deploy","target":"synthetic",
+                "scope":"fixture","digest":"a".repeat(64),
+            }),
+        ),
+    ] {
+        let (failed, mcp) = lead.mcp_tool(tool, args.clone());
+        assert!(failed, "{mcp}");
+        let mut cli = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        cli.extend(command);
+        cli.extend(["--stdin", "--json"]);
+        let output = lead.run_in(lead.folder.path(), &cli, &args.to_string());
+        assert_eq!(error_code(&output), mcp["code"].as_str().unwrap());
+    }
+    let synthetic = format!("AKIA{}", "T".repeat(16));
+    let (failed, error) = lead.mcp_tool(
+        "postquay_send",
+        json!({
+            "operation_id":id(),"kind":"status","body":synthetic,
+        }),
+    );
+    assert!(failed);
+    assert_eq!(error["code"], "content_policy_rejected");
+    assert!(!error.to_string().contains(&synthetic));
+    let (failed, error) = lead.mcp_tool("postquay_brief", json!({"session":"fixture-forgery"}));
+    assert!(failed);
+    assert_eq!(error["code"], "invalid_payload");
+
+    let unbound = lead.run_in(lead.folder.path(), &["agent", "mcp"], "");
+    assert_eq!(unbound.status.code(), Some(5));
+    assert!(unbound.stdout.is_empty());
+    assert_mcp_revocation(&lead);
+}
+
+fn assert_mcp_revocation(home: &Computer) {
+    use std::io::{BufRead, BufReader};
+
+    let context = home.folder.path().join("mcp-context.json");
+    let program = env!("CARGO_BIN_EXE_postquay");
+    let mut child = Command::new(program)
+        .args([
+            "run",
+            "sh",
+            "-c",
+            r#""$0" agent context --json >"$1"; exec "$0" agent mcp"#,
+            program,
+        ])
+        .arg(&context)
+        .current_dir(home.folder.path())
+        .env("POSTQUAY_HOME", home.home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25"}}}}"#).unwrap();
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 1);
+    let context: Value = serde_json::from_slice(&fs::read(context).unwrap()).unwrap();
+    let session_id = context["context"]["session_id"].as_str().unwrap();
+    text(&home.run(&["session", "revoke", session_id]));
+    let sent = writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"postquay_brief","arguments":{{}}}}}}"#
+    );
+    drop(input);
+    line.clear();
+    if sent.is_ok() && output.read_line(&mut line).unwrap() > 0 {
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            matches!(
+                error["code"].as_str(),
+                Some("session_revoked" | "session_invalid")
+            ),
+            "{error}"
+        );
+    }
+    child.wait().unwrap();
 }

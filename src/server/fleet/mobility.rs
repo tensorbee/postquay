@@ -112,7 +112,23 @@ pub(crate) enum Operation {
         fence: Fence,
         job: activity::Job,
     },
+    Checklist {
+        fence: Fence,
+        input: super::checklist::Action,
+    },
+    Brief {
+        fence: Fence,
+        channel_id: Option<String>,
+        agent_id: Option<String>,
+    },
+    Handoff {
+        fence: Fence,
+        input: super::briefing::Handoff,
+    },
     LockList,
+    LockInspect {
+        fence: Fence,
+    },
     LockAcquire {
         fence: Fence,
         key: String,
@@ -328,7 +344,7 @@ pub(super) fn observed_fleet(
     Ok(view)
 }
 
-fn validate_fence(
+pub(crate) fn validate_fence(
     tx: &Transaction<'_>,
     context: &AuthContext,
     project: &str,
@@ -933,8 +949,7 @@ pub(super) fn run(
             validate_fence(&tx, context, id, &fence, restore)?;
             let policy =
                 crate::server::content_policy::project_policy(&tx, &context.org.org_id, id)?;
-            policy.scan(crate::content_guard::Field::Subject, &post.subject, None)?;
-            policy.scan(crate::content_guard::Field::Body, &post.body, None)?;
+            post.check_content(&policy)?;
             activity::publish(&tx, id, &fence.role, post, now)?
         }
         Operation::TopicRead { fence, message_id } => {
@@ -944,6 +959,37 @@ pub(super) fn run(
         Operation::Job { fence, job } => {
             validate_fence(&tx, context, id, &fence, restore)?;
             activity::job(&tx, id, &fence.role, job, now)?
+        }
+        Operation::Checklist { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            super::checklist::run(&tx, context, id, &fence.role, input, now)?
+        }
+        Operation::Brief {
+            fence,
+            channel_id,
+            agent_id,
+        } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            match (channel_id.as_deref(), agent_id.as_deref()) {
+                (Some(channel), Some(agent)) => {
+                    let locks = list_locks(&tx, id, now, ttl)?;
+                    let scope = super::briefing::Scope {
+                        project: id,
+                        role: &fence.role,
+                        channel,
+                        agent,
+                    };
+                    let mut result = super::briefing::read(&tx, context, &scope, locks)?;
+                    result["project"] = json!(project);
+                    result
+                }
+                (None, None) => super::checklist::briefing(&tx, id)?,
+                _ => return Err(AuthError::InvalidPayload),
+            }
+        }
+        Operation::Handoff { fence, input } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            super::briefing::record(&tx, context, id, &fence.role, input, now)?
         }
         Operation::Configure {
             role,
@@ -997,6 +1043,10 @@ pub(super) fn run(
             )?
         }
         Operation::LockList => list_locks(&tx, id, now, ttl)?,
+        Operation::LockInspect { fence } => {
+            validate_fence(&tx, context, id, &fence, restore)?;
+            list_locks(&tx, id, now, ttl)?
+        }
         Operation::LockAcquire { fence, key } => {
             validate_fence(&tx, context, id, &fence, restore)?;
             db(tx.execute(

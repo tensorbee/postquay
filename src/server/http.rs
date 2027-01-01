@@ -95,6 +95,7 @@ pub enum Handler {
     RenameAgent,
     AssignAgent,
     PublishMessage,
+    Decisions,
     PublishSharedTask,
     RequestReview,
     MutateReview,
@@ -382,6 +383,12 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/channels/{channel_id}/messages",
         auth: AuthClass::Tenant,
         handler: Handler::PublishMessage,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/decisions",
+        auth: AuthClass::Tenant,
+        handler: Handler::Decisions,
     },
     RouteSpec {
         method: Method::POST,
@@ -804,6 +811,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
+        (Method::POST, Handler::Decisions) => post(crate::server::decisions::command),
         (Method::POST, Handler::MutateReview) => post(routes::reviews::mutate),
         (Method::POST, Handler::RequestReview) => post(routes::reviews::request),
         (Method::GET, Handler::ShowReview) => get(routes::reviews::show),
@@ -1505,7 +1513,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 81);
+        assert_eq!(ROUTES.len(), 82);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1539,6 +1547,7 @@ mod tests {
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
                 | "/v1/channels/{channel_id}/messages"
+                | "/v1/channels/{channel_id}/decisions"
                 | "/v1/channels/{channel_id}/task-memory"
                 | "/v1/channels/{channel_id}/reviews"
                 | "/v1/channels/{channel_id}/reviews/actions"

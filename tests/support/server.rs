@@ -258,7 +258,7 @@ fn spawn_server(config: &Path) -> (Child, Option<JoinHandle<String>>, SocketAddr
         Some(true),
         "unexpected readiness line: {line:?}"
     );
-    assert_eq!(readiness["schema_version"].as_u64(), Some(41));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(44));
     assert!(
         readiness
             .get("deletions_applied")

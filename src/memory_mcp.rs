@@ -1,10 +1,11 @@
-//! Optional local MCP transport for the existing scoped task-memory operations.
+//! Local MCP transport for approved workspace operations.
+mod agent_tools;
 use crate::service;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
 const VERSION: &str = "2025-11-25";
-const MAX_LINE: u64 = 64 * 1024;
+const MAX_LINE: u64 = crate::ipc::REQUEST_LIMIT as u64;
 
 #[derive(Clone, Copy)]
 enum Tool {
@@ -204,20 +205,36 @@ fn respond(session: &str, state: &mut State, request: Value) -> Option<Value> {
             if !params["cursor"].is_null() {
                 return Some(rpc_error(id, -32602, "The tool list has one page."));
             }
-            json!({"tools": Tool::ALL.into_iter().map(Tool::definition).collect::<Vec<_>>()})
+            let memory = Tool::ALL.into_iter().map(Tool::definition);
+            let agent = agent_tools::AgentTool::ALL
+                .into_iter()
+                .map(agent_tools::AgentTool::definition);
+            json!({"tools": memory.chain(agent).collect::<Vec<_>>()})
         }
         "tools/call" if *state == State::Ready => {
             let Some(name) = params["name"].as_str() else {
-                return Some(rpc_error(id, -32602, "Specify a memory tool."));
+                return Some(rpc_error(id, -32602, "Specify a Postquay tool."));
             };
-            let Some(tool) = Tool::ALL.into_iter().find(|tool| tool.name() == name) else {
-                return Some(rpc_error(id, -32602, "Unknown memory tool."));
+            let empty = serde_json::Map::new();
+            let args = match params.get("arguments") {
+                None => &empty,
+                Some(value) => match value.as_object() {
+                    Some(args) => args,
+                    None => {
+                        return Some(rpc_error(id, -32602, "Tool arguments must be an object."));
+                    }
+                },
             };
-            let args = params["arguments"].clone();
-            if !args.is_object() {
-                return Some(rpc_error(id, -32602, "Tool arguments must be an object."));
+            if let Some(tool) = Tool::ALL.into_iter().find(|tool| tool.name() == name) {
+                tool.call(session, Value::Object(args.clone()))
+            } else if let Some(tool) = agent_tools::AgentTool::ALL
+                .into_iter()
+                .find(|tool| tool.name() == name)
+            {
+                tool.call(session, args.clone())
+            } else {
+                return Some(rpc_error(id, -32602, "Unknown Postquay tool."));
             }
-            tool.call(session, args)
         }
         "initialize" | "tools/list" | "tools/call" => {
             return Some(rpc_error(id, -32600, "Complete MCP initialization first."));
@@ -230,6 +247,29 @@ fn respond(session: &str, state: &mut State, request: Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_both_agent_and_memory_contracts() {
+        let mut state = State::Ready;
+        let reply = respond(
+            "synthetic",
+            &mut state,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let names = tools
+            .iter()
+            .map(|definition| definition["name"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            names.len(),
+            Tool::ALL.len() + agent_tools::AgentTool::ALL.len()
+        );
+        assert!(names.contains("postquay_memory_resume"));
+        assert!(names.contains("postquay_brief"));
+        assert!(names.contains("postquay_approval_request"));
+    }
 
     #[test]
     fn a_lost_memory_reply_preserves_write_retry_information() {

@@ -2287,8 +2287,24 @@ fn offline_content(
     })
 }
 
+fn fleet_content_write(operation: &Value) -> bool {
+    match operation["kind"].as_str() {
+        Some("topic_send" | "handoff") => true,
+        Some("decisions" | "checklist") => operation["input"]["action"] != "list",
+        _ => false,
+    }
+}
+
 fn content_payload(value: &Value) -> &Value {
     match value["command"].as_str() {
+        Some("fleet_agent")
+            if matches!(
+                value["operation"]["kind"].as_str(),
+                Some("decisions" | "checklist" | "handoff")
+            ) =>
+        {
+            &value["operation"]["input"]
+        }
         Some("fleet_agent") => &value["operation"]["post"],
         Some("review_mutate") => &value["input"]["action"],
         _ => value,
@@ -2317,7 +2333,7 @@ fn outbound_content(
     }
     let command = match value["command"].as_str() {
         Some(command @ ("send" | "reply" | "resolve")) => command,
-        Some("fleet_agent") if value["operation"]["kind"] == "topic_send" => "send",
+        Some("fleet_agent") if fleet_content_write(&value["operation"]) => "send",
         Some("review_mutate") => "review_write",
         _ => return Ok(None),
     };
@@ -4473,6 +4489,7 @@ enum DeferredKind {
         row: ProfileRow,
         project: String,
         view: bool,
+        mutating: bool,
         attach: bool,
         mobility: bool,
     },
@@ -8567,7 +8584,7 @@ fn needs_a_remote_slot(
 fn changes_the_server(kind: &DeferredKind) -> bool {
     // Without a default, so that a new kind has to be decided.
     match kind {
-        DeferredKind::Fleet { view, .. } => !view,
+        DeferredKind::Fleet { mutating, .. } => *mutating,
         DeferredKind::Review { operation_id, .. } => operation_id.is_some(),
         DeferredKind::SharedTaskManage { action, .. } => {
             matches!(
@@ -14577,7 +14594,12 @@ fn remote_command(
             sessions,
             session_token,
         )),
-        "fleet" if value["input"]["operation"]["kind"] == "topic_send" => {
+        "fleet"
+            if matches!(
+                value["input"]["operation"]["kind"].as_str(),
+                Some("topic_send" | "checklist" | "brief" | "handoff")
+            ) =>
+        {
             Some(DispatchResult::Reply(
                 failure(request_id.to_owned(), ErrorBody::session_required()),
                 false,
@@ -19883,6 +19905,17 @@ fn agent_fleet_command(
     sessions: &mut Sessions,
     session_token: &str,
 ) -> DispatchResult {
+    if value["operation"]["kind"] == "decisions" {
+        return agent_decision_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        );
+    }
     let input = (|| -> Result<Value, ErrorBody> {
         reject_fields(
             value,
@@ -19891,17 +19924,21 @@ fn agent_fleet_command(
         let operation = value
             .get("operation")
             .ok_or_else(ErrorBody::invalid_payload)?;
-        let action = field(operation, "kind")?;
-        let capability = if action == "topic_send" {
-            "send"
-        } else {
-            "wait"
-        };
+        let write = fleet_content_write(operation);
+        let future = matches!(
+            operation["kind"].as_str(),
+            Some("sync_check" | "approval_request")
+        );
+        let capability = if write || future { "send" } else { "wait" };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
-        if action == "topic_send" {
-            crate::content_guard::workspace(Path::new(&grant.root))?.message(&operation["post"])?;
+        if write {
+            crate::content_guard::workspace(Path::new(&grant.root))?
+                .message(content_payload(value))?;
         }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
+        if future {
+            return Err(ErrorBody::unsupported_remote());
+        }
         let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
         if operation.get("fence").is_some()
             || !matches!(
@@ -19909,22 +19946,121 @@ fn agent_fleet_command(
                 "ack"
                     | "check"
                     | "lock_acquire"
+                    | "lock_inspect"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
                     | "topic_read"
+                    | "checklist"
+                    | "brief"
+                    | "handoff"
                     | "job"
             )
         {
             return Err(ErrorBody::invalid_payload());
         }
+        let mut operation = operation.clone();
+        if operation["kind"] == "brief" {
+            reject_fields(&operation, &["kind"])?;
+            operation["channel_id"] = json!(
+                context
+                    .remote_channel_id
+                    .ok_or_else(ErrorBody::unsupported_remote)?
+            );
+            operation["agent_id"] = json!(context.agent_id);
+        }
         Ok(json!({
             "version": value["version"], "request_id": request_id, "command": "fleet",
-            "profile": profile, "input": fleet.request(operation.clone()),
+            "profile": profile, "input": fleet.request(operation),
         }))
     })();
     match input {
         Ok(input) => fleet_command(&input, request_id, journal, profiles, workers),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn agent_decision_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "session", "operation"],
+        )?;
+        let operation = &value["operation"];
+        reject_fields(operation, &["kind", "scope", "input"])?;
+        let input = &operation["input"];
+        let listing = field(input, "action")? == "list";
+        let (context, grant) = authorize_session(
+            sessions,
+            session_token,
+            journal,
+            if listing { "wait" } else { "send" },
+        )?;
+        crate::content_guard::workspace(Path::new(&grant.root))?.message(input)?;
+        let row = profile_access(
+            journal,
+            profiles,
+            workers,
+            context
+                .profile
+                .as_deref()
+                .ok_or_else(ErrorBody::unsupported_remote)?,
+        )?;
+        let scope = match operation["scope"].as_str() {
+            Some("project") => "project",
+            Some("channel") => "channel",
+            None if operation["scope"].is_null() && grant.fleet.is_some() => "project",
+            None if operation["scope"].is_null() => "channel",
+            _ => return Err(invalid_request()),
+        };
+        let fence = if scope == "project" {
+            grant
+                .fleet
+                .ok_or_else(ErrorBody::unsupported_remote)?
+                .fence()
+        } else {
+            Value::Null
+        };
+        let channel_id = context
+            .remote_channel_id
+            .ok_or_else(ErrorBody::unsupported_remote)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::Decisions {
+                    channel_id,
+                    agent_id: context.agent_id,
+                    body: json!({"input": input, "scope": scope, "fence": fence}),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+            kind: DeferredKind::Fleet {
+                row,
+                project: String::new(),
+                view: false,
+                mutating: !listing,
+                attach: false,
+                mobility: true,
+            },
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     }
 }
@@ -19976,6 +20112,13 @@ fn fleet_command(
                 row,
                 project: project.to_owned(),
                 view: action == "view",
+                mutating: match (action, input["operation"]["kind"].as_str()) {
+                    ("view", _) | ("mobility", Some("brief" | "lock_inspect")) => false,
+                    ("mobility", Some("checklist")) => {
+                        input["operation"]["input"]["action"] != "list"
+                    }
+                    _ => true,
+                },
                 attach: action == "attach",
                 mobility: matches!(action, "mobility" | "content_policy_set"),
             },
@@ -21735,6 +21878,7 @@ fn resolve_deferred(
             view,
             attach,
             mobility,
+            ..
         } => {
             if superseded[0] || sync_runtime.pending_logout.contains_key(&row.profile_id) {
                 return failure(request_id, ErrorBody::reauth_required());

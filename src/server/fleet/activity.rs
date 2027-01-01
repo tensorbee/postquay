@@ -228,14 +228,30 @@ pub(crate) struct TopicPost {
     operation_id: String,
     kind: Option<String>,
     #[serde(default)]
-    pub(super) subject: String,
-    pub(super) body: String,
+    subject: String,
+    body: String,
     #[serde(default)]
     blocking: bool,
     priority: Option<String>,
     #[serde(default, alias = "@mentions")]
     mentions: Vec<String>,
     git_ref: Option<GitRef>,
+}
+
+impl TopicPost {
+    pub(super) fn check_content(
+        &self,
+        policy: &crate::content_guard::Policy,
+    ) -> Result<(), AuthError> {
+        use crate::content_guard::Field;
+        policy.scan(Field::Subject, &self.subject, None)?;
+        policy.scan(Field::Body, &self.body, None)?;
+        if let Some(reference) = &self.git_ref {
+            let value = serde_json::to_value(reference).map_err(|_| AuthError::Internal)?;
+            policy.git_ref(&value)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn publish(

@@ -134,6 +134,11 @@ pub enum WorkerRequest {
     WebLink,
     Fleet(Value),
     ContentPolicy(Value),
+    Decisions {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+    },
     RenameAgent {
         channel_id: String,
         agent_id: String,
@@ -2031,6 +2036,34 @@ fn run_job(
                     last_sync: Some(now_text()),
                 },
                 Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::Decisions {
+            channel_id,
+            agent_id,
+            mut body,
+        } => {
+            let result = (|| {
+                body["session_id"] = Value::String(ensure_session(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &channel_id,
+                    &agent_id,
+                )?);
+                remote_body(cache, identity, store, remote, |token| {
+                    remote.decisions(&identity.origin, token, &channel_id, &body)
+                })
+            })();
+            match result {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::Fleet(value),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(error) => WorkerReport::failed(error),
             }
         }
         WorkerRequest::ContentPolicy(body) => {

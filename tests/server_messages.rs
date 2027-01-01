@@ -2102,3 +2102,83 @@ fn pre_send_policy_guards_publication_and_keeps_fixture_text_out_of_storage() {
         }
     }
 }
+
+#[test]
+fn channel_decisions_enforce_membership_and_visible_sources() {
+    let server = start();
+    let lead = access(&exchange(&server, "subject-a", "host-a"));
+    add_member(&server, &lead, "subject-b");
+    let other = access(&exchange(&server, "subject-b", "host-b"));
+    let channel = create_channel(&server, &lead);
+    let channel_id = channel["channel_id"].as_str().unwrap();
+    let session = create_session(
+        &server,
+        &lead,
+        channel_id,
+        channel["agent_id"].as_str().unwrap(),
+    );
+    let session_id = session["session_id"].as_str().unwrap();
+    let thread = uuid::Uuid::new_v4().to_string();
+    let (status, result) = publish(
+        &server,
+        &lead,
+        channel_id,
+        &json!({
+            "message_id": thread, "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1, "session_id": session_id, "kind": "status",
+            "subject": "Synthetic stand-up", "body": "Review the fixture",
+        }),
+    );
+    assert_eq!(status, 201, "{result}");
+    let send = |token: &str, input: Value| {
+        post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/decisions"),
+            &json!({"scope": "channel", "session_id": session_id, "input": input}),
+            Some(token),
+        )
+    };
+    let (status, created) = send(
+        &lead,
+        json!({
+            "action": "pin", "operation_id": uuid::Uuid::new_v4().to_string(),
+            "decision": "Inspect the synthetic fixture.", "source_thread": thread,
+        }),
+    );
+    assert_eq!(status, 200, "{created}");
+    let (status, _) = send(&other, json!({"action": "list"}));
+    assert_eq!(status, 404);
+    let (status, visible) = send(&lead, json!({"action": "list", "active": true}));
+    assert_eq!(status, 200, "{visible}");
+    assert_eq!(visible["decisions"][0]["source"]["thread_id"], thread);
+    let first = created["decision_id"].as_str().unwrap();
+    let advanced = std::thread::scope(|tasks| {
+        let replace = || {
+            send(
+                &lead,
+                json!({
+                    "action": "supersede", "operation_id": uuid::Uuid::new_v4().to_string(),
+                    "decision": "Use the replacement fixture.", "predecessor": first,
+                }),
+            )
+        };
+        let a = tasks.spawn(replace);
+        let b = tasks.spawn(replace);
+        let mut codes = [a.join().unwrap().0, b.join().unwrap().0];
+        codes.sort();
+        codes
+    });
+    assert_eq!(advanced, [200, 409]);
+    let (_, active) = send(&lead, json!({"action": "list", "active": true}));
+    assert_eq!(active["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(active["decisions"][0]["predecessor"], first);
+
+    let (status, _) = send(
+        &lead,
+        json!({
+            "action": "pin", "operation_id": uuid::Uuid::new_v4().to_string(),
+            "decision": "Invisible source.", "source_thread": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    assert_eq!(status, 404);
+}

@@ -335,6 +335,26 @@ enum Route {
         heartbeat_seconds: Option<u64>,
     },
     AgentFleet(Value),
+    AgentFleetRequest(&'static str),
+    AgentChecklist {
+        action: &'static str,
+        item: Option<String>,
+        all: bool,
+        after: i64,
+    },
+    AgentHandoff {
+        note: String,
+        operation_id: String,
+    },
+    AgentBrief {
+        markdown: bool,
+    },
+    AgentDecision {
+        action: Option<&'static str>,
+        scope: Option<String>,
+        active: bool,
+        after: Option<i64>,
+    },
     AgentThread {
         thread_id: String,
         cursor: Option<String>,
@@ -554,6 +574,90 @@ pub fn run(args: Vec<String>) -> ExitCode {
             after_seq,
             heartbeat_seconds,
         ),
+        Route::AgentDecision {
+            action,
+            scope,
+            active,
+            after,
+        } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            let input = match action {
+                Some(action) => match stdin_payload() {
+                    Ok(mut input) if input.get("action").is_none() => {
+                        input["action"] = json!(action);
+                        input
+                    }
+                    Ok(_) => return failure(ErrorBody::invalid_payload()),
+                    Err(error) => return failure(error),
+                },
+                None => {
+                    json!({"action": "list", "active": active, "after": after.unwrap_or_default()})
+                }
+            };
+            service_result(service::fleet_agent(
+                session,
+                json!({
+                    "kind": "decisions", "scope": scope, "input": input,
+                }),
+            ))
+        }
+        Route::AgentChecklist {
+            action,
+            item,
+            all,
+            after,
+        } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            let mut input = if action == "list" {
+                json!({"all": all, "after": after})
+            } else {
+                match stdin_payload() {
+                    Ok(input)
+                        if input.get("action").is_none() && input.get("item_id").is_none() =>
+                    {
+                        input
+                    }
+                    Ok(_) => return failure(ErrorBody::invalid_payload()),
+                    Err(error) => return failure(error),
+                }
+            };
+            if let Some(item) = item {
+                input["item_id"] = json!(item);
+            }
+            input["action"] = json!(action);
+            service_result(service::fleet_agent(
+                session,
+                json!({"kind": "checklist", "input": input}),
+            ))
+        }
+        Route::AgentHandoff { note, operation_id } => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::fleet_agent(
+                session,
+                json!({
+                    "kind": "handoff", "input": {"note": note, "operation_id": operation_id},
+                }),
+            ))
+        }
+        Route::AgentBrief { markdown } => agent_brief(session.as_deref(), markdown),
+        Route::AgentFleetRequest(kind) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            match stdin_payload() {
+                Ok(input) => service_result(service::fleet_agent(
+                    session,
+                    json!({"kind": kind, "input": input}),
+                )),
+                Err(error) => failure(error),
+            }
+        }
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -3565,12 +3669,143 @@ fn route_device(args: &[String]) -> Route {
     }
 }
 
+fn route_agent_checklist(args: &[String]) -> Route {
+    let Some((action, args)) = args.split_first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    let Ok((words, mut flags, switches)) =
+        parse_command_args(args, &["after"], &["all", "stdin", "json"])
+    else {
+        return Route::Failure(ErrorBody::invalid_request());
+    };
+    let (action, item) = match (action.as_str(), words.as_slice()) {
+        ("add", []) => ("add", None),
+        ("done", [item]) if crate::server::is_uuid(item) => ("done", Some(item.clone())),
+        ("list", []) => ("list", None),
+        _ => return Route::Failure(ErrorBody::invalid_request()),
+    };
+    let write = action != "list";
+    if !switches.contains("json")
+        || switches.contains("stdin") != write
+        || (write && (switches.contains("all") || flags.contains_key("after")))
+    {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    let after = match flags.remove("after").map(|n| n.parse::<i64>()).transpose() {
+        Ok(after) if after.is_none_or(|n| n >= 0) => after.unwrap_or_default(),
+        _ => return Route::Failure(ErrorBody::invalid_request()),
+    };
+    Route::AgentChecklist {
+        action,
+        item,
+        after,
+        all: switches.contains("all"),
+    }
+}
+
 fn route_agent(args: &[String]) -> Route {
+    if exact(args, &["sync-check", "--stdin", "--json"]) {
+        return Route::AgentFleetRequest("sync_check");
+    }
+    if exact(args, &["approval", "request", "--stdin", "--json"]) {
+        return Route::AgentFleetRequest("approval_request");
+    }
+    if exact(args, &["lock", "list", "--json"]) {
+        return Route::AgentFleet(json!({"kind":"lock_inspect"}));
+    }
+    if let [noun, action, key, flag] = args
+        && noun == "lock"
+        && action == "acquire"
+        && flag == "--json"
+    {
+        return Route::AgentFleet(json!({"kind":"lock_acquire","key":key}));
+    }
+    match args.first().map(String::as_str) {
+        Some("checklist") => return route_agent_checklist(&args[1..]),
+        Some("handoff") => {
+            return match parse_command_args(&args[1..], &["note", "operation-id"], &["json"]) {
+                Ok((words, mut flags, switches))
+                    if words.is_empty() && switches.contains("json") =>
+                {
+                    let Some(note) = flags.remove("note").filter(|text| !text.trim().is_empty())
+                    else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    let operation_id = flags
+                        .remove("operation-id")
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    if !crate::server::is_uuid(&operation_id) {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    }
+                    Route::AgentHandoff { note, operation_id }
+                }
+                _ => Route::Failure(ErrorBody::invalid_request()),
+            };
+        }
+        Some("brief") => {
+            return match parse_command_args(&args[1..], &["format"], &["json"]) {
+                Ok((words, mut flags, switches)) if words.is_empty() => {
+                    match flags.remove("format").as_deref() {
+                        Some("md") if !switches.contains("json") => {
+                            Route::AgentBrief { markdown: true }
+                        }
+                        Some("json") => Route::AgentBrief { markdown: false },
+                        None => Route::AgentBrief {
+                            markdown: !switches.contains("json"),
+                        },
+                        _ => Route::Failure(ErrorBody::invalid_request()),
+                    }
+                }
+                _ => Route::Failure(ErrorBody::invalid_request()),
+            };
+        }
+        _ => {}
+    }
     if let [verb, program, mode, ..] = args
         && verb == "antigravity-acp"
         && mode == "acp"
     {
         return Route::AntigravityAcp(program.clone(), args[2..].to_vec());
+    }
+    if let Some(verb @ ("decision" | "decisions")) = args.first().map(String::as_str) {
+        let (action, args) = if verb == "decisions" {
+            (None, &args[1..])
+        } else {
+            match args.get(1).map(String::as_str) {
+                Some("pin") => (Some("pin"), &args[2..]),
+                Some("supersede") => (Some("supersede"), &args[2..]),
+                Some("list") => (None, &args[2..]),
+                _ => return Route::Failure(ErrorBody::invalid_request()),
+            }
+        };
+        return match parse_command_args(args, &["scope", "after"], &["active", "stdin", "json"]) {
+            Ok((words, mut flags, switches))
+                if words.is_empty()
+                    && switches.contains("json")
+                    && (switches.contains("stdin") == action.is_some())
+                    && (action.is_none()
+                        || (!switches.contains("active") && !flags.contains_key("after"))) =>
+            {
+                let scope = flags.remove("scope");
+                if scope
+                    .as_deref()
+                    .is_some_and(|scope| !matches!(scope, "channel" | "project"))
+                {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let after = match flags.remove("after").map(|n| n.parse::<i64>()).transpose() {
+                    Ok(after) if after.is_none_or(|after| after >= 0) => after,
+                    _ => return Route::Failure(ErrorBody::invalid_request()),
+                };
+                Route::AgentDecision {
+                    action,
+                    scope,
+                    active: switches.contains("active"),
+                    after,
+                }
+            }
+            _ => Route::Failure(ErrorBody::invalid_request()),
+        };
     }
     if exact(args, &["mcp"]) {
         return Route::AgentMemoryMcp;
@@ -5507,31 +5742,17 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         return failure(error);
     }
     let mut fields = payload.as_object().cloned().unwrap_or_default();
-    if command == "send"
-        && (fields.contains_key("topic")
-            || fields
-                .get("to")
-                .and_then(Value::as_str)
-                .is_some_and(|recipient| recipient.starts_with('#')))
-    {
+    if command == "send" && crate::contract::is_topic_send(&fields) {
         let Some(session) = session else {
             return failure(no_session());
         };
         if !attachments.is_empty() {
             return failure(ErrorBody::invalid_payload());
         }
-        if let Some(to) = fields.remove("to") {
-            if fields.contains_key("topic")
-                || !to.as_str().is_some_and(|name| name.starts_with('#'))
-            {
-                return failure(ErrorBody::invalid_payload());
-            }
-            fields.insert("topic".into(), to);
-        }
-        return service_result(service::fleet_agent(
-            session,
-            json!({"kind": "topic_send", "post": fields}),
-        ));
+        return match crate::contract::topic_send(fields) {
+            Ok(operation) => service_result(service::fleet_agent(session, operation)),
+            Err(error) => failure(error),
+        };
     }
     if let Err(error) = crate::contract::reject_payload_fields(command, &fields) {
         return failure(error);
@@ -5574,6 +5795,128 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         _ => service::reply(fields),
     };
     service_result(result)
+}
+
+fn agent_brief(session: Option<&str>, markdown: bool) -> ExitCode {
+    let Some(session) = session else {
+        return failure(no_session());
+    };
+    let result = service::fleet_agent(session, json!({"kind": "brief"}));
+    if !markdown {
+        return service_result(result);
+    }
+    match result {
+        Ok(envelope) if envelope["ok"] == true => {
+            println!("{}", briefing_markdown(&envelope["data"]));
+            ExitCode::SUCCESS
+        }
+        result => service_result(result),
+    }
+}
+
+fn briefing_markdown(data: &Value) -> String {
+    let mut output = String::from("# Role briefing");
+    let clean = |value: &Value| {
+        shown(value.as_str().unwrap_or_default())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if let Some(project) = data["project"].as_str() {
+        output.push_str(&format!(
+            "\n\nProject {} · role {} · repository {} · branch {} · harness {}",
+            shown(project),
+            clean(&data["role"]["name"]),
+            clean(&data["role"]["repo"]),
+            clean(&data["role"]["branch"]),
+            clean(&data["role"]["harness"])
+        ));
+    }
+    for (title, rows, id_field, summary_field) in [
+        ("Open inbox", &data["open_inbox"], "thread_id", "subject"),
+        ("Open outbox", &data["open_outbox"], "thread_id", "subject"),
+        (
+            "Blocking topic posts",
+            &data["blocking"],
+            "message_id",
+            "subject",
+        ),
+        (
+            "Project decisions",
+            &data["active_decisions"]["project"],
+            "decision_id",
+            "decision",
+        ),
+        (
+            "Channel decisions",
+            &data["active_decisions"]["channel"],
+            "decision_id",
+            "decision",
+        ),
+        ("Allocation locks", &data["locks"], "key", "holder_role"),
+        (
+            "Pending deploy actions",
+            &data["pending_checklist"],
+            "item_id",
+            "title",
+        ),
+        (
+            "Recent threads",
+            &data["recent_threads"],
+            "thread_id",
+            "subject",
+        ),
+    ] {
+        output.push_str(&format!("\n\n## {title}"));
+        if let Some(rows) = rows.as_array().filter(|rows| !rows.is_empty()) {
+            for row in rows {
+                output.push_str(&format!(
+                    "\n- {} {}",
+                    clean(&row[id_field]),
+                    clean(&row[summary_field])
+                ));
+            }
+        } else {
+            output.push_str("\nNone.");
+        }
+    }
+    if let Some(topics) = data["recent_topics"].as_array() {
+        let references = topics
+            .iter()
+            .filter_map(|topic| topic["git_ref"]["pr_url"].as_str());
+        let mut emitted = std::collections::HashSet::new();
+        for url in references {
+            if !emitted.insert(url) {
+                continue;
+            }
+            if emitted.len() == 1 {
+                output.push_str("\n\n## Recent pull requests");
+            }
+            output.push_str(&format!("\n- {}", shown(url)));
+        }
+    }
+    output.push_str("\n\n## Latest handoff");
+    if let Some(note) = data["latest_handoff"]["note"].as_str() {
+        output.push_str(&format!(
+            "\nVersion {}\n\n{}",
+            data["latest_handoff"]["version"],
+            shown(note)
+        ));
+    } else {
+        output.push_str("\nNone.");
+    }
+    output.push_str("\n\n## Active job");
+    if let Some(job) = data["role"]["job"]["summary"].as_str() {
+        output.push_str(&format!("\n{}", shown(job)));
+    } else {
+        output.push_str("\nNone.");
+    }
+    if data["checklist_has_more"] == true {
+        output.push_str(
+            "\n\nMore checklist items are available through postquay agent checklist list.",
+        );
+    }
+    output
 }
 
 fn agent_inbox(
@@ -6780,7 +7123,19 @@ Project fleets:
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
-  postquay agent context --json Read the session binding plus the versioned
+  postquay agent context --json
+  postquay agent decision pin --stdin [--scope channel|project] --json
+  postquay agent decision supersede --stdin [--scope channel|project] --json
+  postquay agent decisions [--active] [--scope channel|project] [--after SEQ] --json
+  postquay agent checklist add --stdin --json
+  postquay agent checklist done ITEM_ID --stdin --json
+  postquay agent checklist list [--all] [--after SEQ] --json
+  postquay agent brief [--format md|json]
+  postquay agent handoff --note TEXT [--operation-id UUID] --json
+  postquay agent lock list --json
+  postquay agent lock acquire KEY --json
+  postquay agent sync-check --stdin --json
+  postquay agent approval request --stdin --json Read the session binding plus the versioned
                                 capability block: protocol, commands, limits and
                                 features.
   postquay agent send --stdin --json [--attach PATH]...

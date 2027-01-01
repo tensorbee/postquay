@@ -292,3 +292,9 @@ Use the review ID and pass number from the inbox, then open the pass to get its 
 After a fix, the requester runs `postquay agent review rerequest --stdin --json` with the current pass and an action containing the replacement `target` and optional fix `evidence`. The next numbered pass retains prior findings. If the inbox conversation has been resolved or retired, the reviewer receives a fresh notice with the same review ID. The reviewer can use `postquay agent review assess --stdin --json` with a `finding_id`, `state` of `verified`, `open` or `waived`, and `evidence`. A waiver records the reviewer's reason. When a finding is still open, a clean verdict is refused. For a lost response, reuse the original operation UUID and input. When the pass changed, refresh before acting.
 
 Run `postquay review list` from the bound folder or run `postquay agent review list --json` in an approved agent session. An assigned reviewer can report an unavailable target with `postquay agent review block --stdin --json` and put the reason under `action.reason`. For shared reviews the status appears on the web channel page. An operator can export a specific pass with `postquay review export --id ID --pass 2` from the approved folder. The export writes Markdown to standard output.
+
+### Local MCP fleet tools
+
+Run `postquay agent mcp` inside an approved workspace session. The local tools include inbox, send, reply, acknowledge, briefing, handoff, decisions, checklist, locks and active jobs, alongside the task memory tools. The MCP adapter uses the same daemon operations and content policy as the CLI. A revoked workspace grant also ends tool access.
+
+Sync-check and action approval requests have CLI and MCP contracts. They return a capability error until the connected server supports the respective feature.
