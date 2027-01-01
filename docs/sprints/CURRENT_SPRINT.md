@@ -16,10 +16,10 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-094 | [plan](../../.claude/plans/F-094-design.md) | Disjoint allocation locks and atomic sequence pools | L | pending | - | F-087, F-092 |
+| F-094 | [plan](../../.claude/plans/F-094-design.md) | Disjoint allocation locks and atomic sequence pools | L | done | - | F-087, F-092 |
 | F-095 | [plan](../../.claude/plans/F-095-design.md) | Touched-file sync registry and overlap warnings | M | pending | - | F-086, F-094 |
 | F-096 | [plan](../../.claude/plans/F-096-design.md) | Searchable audit trail and Markdown export | M | pending | - | F-090, F-092, F-082 |
 
-Ready to start: F-094, F-096
+Ready to start: F-095, F-096
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

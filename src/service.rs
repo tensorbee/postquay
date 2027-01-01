@@ -14597,7 +14597,7 @@ fn remote_command(
         "fleet"
             if matches!(
                 value["input"]["operation"]["kind"].as_str(),
-                Some("topic_send" | "checklist" | "brief" | "handoff")
+                Some("topic_send" | "checklist" | "brief" | "handoff" | "sequence_take")
             ) =>
         {
             Some(DispatchResult::Reply(
@@ -19929,11 +19929,29 @@ fn agent_fleet_command(
             operation["kind"].as_str(),
             Some("sync_check" | "approval_request")
         );
-        let capability = if write || future { "send" } else { "wait" };
+        let allocation = matches!(
+            operation["kind"].as_str(),
+            Some("lock_acquire" | "lock_release" | "sequence_take")
+        );
+        let capability = if write || future || allocation {
+            "send"
+        } else {
+            "wait"
+        };
         let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
         if write {
             crate::content_guard::workspace(Path::new(&grant.root))?
                 .message(content_payload(value))?;
+        }
+        if operation["kind"] == "lock_acquire" {
+            let policy = crate::content_guard::workspace(Path::new(&grant.root))?;
+            policy
+                .scan(
+                    crate::content_guard::Field::Body,
+                    field(operation, "key")?,
+                    None,
+                )
+                .map_err(|violation| violation.error())?;
         }
         let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
         if future {
@@ -19947,6 +19965,8 @@ fn agent_fleet_command(
                     | "check"
                     | "lock_acquire"
                     | "lock_inspect"
+                    | "lock_release"
+                    | "sequence_take"
                     | "standby"
                     | "topic_subscribe"
                     | "topic_send"
@@ -21099,6 +21119,14 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
                 return error;
             };
             let mut map = serde_json::Map::new();
+            if let Some((role, epoch, offline)) = &details.lock {
+                map.insert("holder_role".into(), json!(role));
+                map.insert("lease_epoch".into(), json!(epoch));
+                map.insert(
+                    "status".into(),
+                    json!(if *offline { "holder_offline" } else { "held" }),
+                );
+            }
             if let Some(reason) = &details.reason {
                 map.insert("reason".into(), json!(reason));
             }

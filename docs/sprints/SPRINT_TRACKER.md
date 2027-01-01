@@ -97,3 +97,4 @@ Generated from done stories and completion records.
 | F-091 | Pending operational and deploy runbook checklist | S18 | S | not measured | 2027-01-01 |
 | F-092 | Deterministic role briefing and explicit session handoffs | S18 | M | not measured | 2027-01-01 |
 | F-093 | Full-surface local MCP server | S18 | L | not measured | 2027-01-01 |
+| F-094 | Disjoint allocation locks and atomic sequence pools | S19 | L | not measured | 2027-01-01 |

@@ -1110,7 +1110,10 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
         [first, rest @ ..]
-            if matches!(first.as_str(), "role" | "coordinator" | "lock" | "topic") =>
+            if matches!(
+                first.as_str(),
+                "role" | "coordinator" | "lock" | "topic" | "sequence"
+            ) =>
         {
             fleet_mobility::route(first, rest)
         }
@@ -4030,7 +4033,7 @@ fn route_agent(args: &[String]) -> Route {
             },
             Err(error) => Route::Failure(error),
         },
-        "ack" | "job" | "topic" => fleet_mobility::route_agent(args),
+        "ack" | "job" | "topic" | "lock" | "sequence" => fleet_mobility::route_agent(args),
         "wait" => match parse_wait_args(args) {
             Ok((timeout_seconds, after_seq, heartbeat_seconds)) => Route::AgentWait {
                 timeout_seconds,
@@ -6568,6 +6571,8 @@ Project fleets:
   postquay coordinator grant ROLE --project NAME [--expected-revision N]
   postquay coordinator claim [--expected-revision N]
   postquay lock acquire KEY [--json]
+  postquay lock release KEY --operation-id UUID [--json]
+  postquay sequence create NAME --project NAME [--start N] [--prefix PREFIX] [--json]
   postquay lock list [--project NAME] [--json]
   postquay lock reclaim KEY --project NAME --force --reason REASON
   postquay topic create TOPIC --project NAME [--json]
@@ -7134,6 +7139,8 @@ Project fleets:
   postquay agent handoff --note TEXT [--operation-id UUID] --json
   postquay agent lock list --json
   postquay agent lock acquire KEY --json
+  postquay agent lock release KEY --operation-id UUID --json
+  postquay agent sequence take NAME [--count N] --operation-id UUID --json
   postquay agent sync-check --stdin --json
   postquay agent approval request --stdin --json Read the session binding plus the versioned
                                 capability block: protocol, commands, limits and

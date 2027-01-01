@@ -153,6 +153,10 @@ Coordination Discipline:
   `postquay agent handoff --note "..."`.
 ```
 
+For a migration slot, acquire a project key such as `postquay lock acquire migrations:root:V0034 --json`. A conflicting request returns the current holder role, lease epoch and health. Release the key from its holder workspace with `postquay lock release migrations:root:V0034 --operation-id UUID --json`. Generate a UUID for each new release and reuse it only to retry that release. The server records the actor and role epoch.
+
+A project operator can create a sequence pool with `postquay sequence create story-keys:F-Z --project clinical-imaging --start 25 --prefix F-Z --json`. In an approved role session, use `postquay agent sequence take story-keys:F-Z --operation-id UUID --json` and read the returned number and label, such as `F-Z025`. A reservation can request up to 100 contiguous numbers with `--count`. Reuse the same operation ID and count if a response is lost. Once reserved, a number is consumed even if the role never uses it.
+
 ### 4.2 Parallel Monorepo Lanes (`int` and `acme2` on `acme-app`)
 
 ```markdown

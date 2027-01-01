@@ -47,6 +47,8 @@ fn parse(noun: &str, args: &[String]) -> Result<Options, ErrorBody> {
         ("topic", "create") => (&[], &["json"]),
         ("role", "ack") | ("lock", "acquire" | "list") => (&[], &["json"]),
         ("role", "check") => (&["coordinator-revision"], &["json"]),
+        ("lock", "release") => (&["operation-id"], &["json"]),
+        ("sequence", "create") => (&["start", "prefix"], &["json"]),
         ("lock", "reclaim") => (&["reason"], &["force", "json"]),
         ("coordinator", "configure") => (
             &["deputies", "heartbeat-seconds", "grace-seconds"],
@@ -126,6 +128,19 @@ fn parse(noun: &str, args: &[String]) -> Result<Options, ErrorBody> {
         }
         ("lock", "list", []) => Action::Project(json!({"kind": "lock_list"})),
         ("lock", "acquire", [key]) => Action::Bound(json!({"kind": "lock_acquire", "key": key})),
+        ("lock", "release", [key]) => {
+            let operation = flags
+                .remove("operation-id")
+                .ok_or_else(ErrorBody::invalid_request)?;
+            Action::Bound(json!({"kind": "lock_release", "key": key, "operation_id": operation}))
+        }
+        ("sequence", "create", [name]) => {
+            let start = number("start")?.unwrap_or(1);
+            Action::Project(
+                json!({"kind": "sequence_create", "name": name, "start": start,
+                "prefix": flags.remove("prefix")}),
+            )
+        }
         ("lock", "reclaim", [key]) if enabled.contains("force") => {
             let reason = flags
                 .remove("reason")
@@ -149,6 +164,42 @@ pub(super) fn route_agent(args: &[String]) -> Route {
 
 fn parse_agent(args: &[String]) -> Result<Value, ErrorBody> {
     match args {
+        [command, action, rest @ ..]
+            if matches!(
+                (command.as_str(), action.as_str()),
+                ("lock", "release") | ("sequence", "take")
+            ) =>
+        {
+            let allowed: &[&str] = if command == "sequence" {
+                &["operation-id", "count"]
+            } else {
+                &["operation-id"]
+            };
+            let (words, mut flags, switches) = parse_command_args(rest, allowed, &["json"])?;
+            let [name] = words.as_slice() else {
+                return Err(ErrorBody::invalid_request());
+            };
+            let operation = flags
+                .remove("operation-id")
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .filter(|_| switches.contains("json"))
+                .ok_or_else(ErrorBody::invalid_request)?;
+            if command == "lock" {
+                return Ok(json!({"kind": "lock_release", "key": name, "operation_id": operation}));
+            }
+            let count = flags
+                .remove("count")
+                .map(|value| value.parse::<u32>())
+                .transpose()
+                .map_err(|_| ErrorBody::invalid_request())?
+                .unwrap_or(1);
+            if !(1..=100).contains(&count) {
+                return Err(ErrorBody::invalid_request());
+            }
+            Ok(
+                json!({"kind": "sequence_take", "input": {"name": name, "count": count, "operation_id": operation}}),
+            )
+        }
         [command, rest @ ..] if command == "ack" => {
             let (words, _, switches) = parse_command_args(rest, &[], &["topic", "json"])?;
             let [seq] = words.as_slice() else {

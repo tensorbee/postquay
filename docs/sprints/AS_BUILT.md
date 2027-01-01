@@ -95,3 +95,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S18 · [F-091 Pending operational and deploy runbook checklist](as-built/S18/F-091.md) · 2027-01-01
 - S18 · [F-092 Deterministic role briefing and explicit session handoffs](as-built/S18/F-092.md) · 2027-01-01
 - S18 · [F-093 Full-surface local MCP server](as-built/S18/F-093.md) · 2027-01-01
+- S19 · [F-094 Disjoint allocation locks and atomic sequence pools](as-built/S19/F-094.md) · 2027-01-01

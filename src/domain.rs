@@ -48,6 +48,8 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "ack",
     "job",
     "topic",
+    "lock",
+    "sequence",
     "memory",
     "review",
 ];
@@ -144,6 +146,11 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
         "coordinator_superseded",
         false,
         "The coordinator revision or lease has changed.",
+    ),
+    (
+        "sequence_exhausted",
+        false,
+        "The requested range exceeds the sequence pool limit.",
     ),
     (
         "lock_held",
@@ -1676,6 +1683,7 @@ pub fn exit_code_for(code: &str) -> u8 {
         "role_held"
         | "coordinator_superseded"
         | "lock_held"
+        | "sequence_exhausted"
         | "project_exists"
         | "claim_held"
         | "lease_superseded"

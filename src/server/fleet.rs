@@ -1,6 +1,7 @@
 //! Organisation-scoped fleets and device-owned role leases.
 
 mod activity;
+mod allocation;
 mod briefing;
 mod checklist;
 mod mobility;

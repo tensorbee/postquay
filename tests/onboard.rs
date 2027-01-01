@@ -3470,3 +3470,187 @@ fn assert_mcp_revocation(home: &Computer) {
     }
     child.wait().unwrap();
 }
+
+#[test]
+fn project_allocation_races_are_disjoint_and_replay_safely() {
+    if !inside_disposable_keyring("project_allocation_races_are_disjoint_and_replay_safely") {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let lead = Computer::new();
+    let build = Computer::new();
+    for (home, account) in [(&lead, "sam"), (&build, "maya")] {
+        text(&home.run(&["connect", &invite_link(&origin, account), "--yes"]));
+    }
+    text(&lead.run(&["project", "create", "allocations", "--agent", "lead"]));
+    let member: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&lead.run(&["project", "grant", "allocations", &member]));
+    for (home, role) in [(&lead, "lead"), (&build, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "allocations",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+
+    let key = "migrations:root:V0034";
+    let lock = |home: &Computer| -> Value {
+        let output = home.run(&["lock", "acquire", key, "--json"]);
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| lock(&lead));
+        let right = lock(&build);
+        (left.join().unwrap(), right)
+    });
+    let (holder, guest, role, winner, conflict) = if left["ok"] == true {
+        (&lead, &build, "lead", left, right)
+    } else {
+        (&build, &lead, "build", right, left)
+    };
+    assert_eq!(winner["data"]["holder_role"], role, "{winner}");
+    assert_eq!(conflict["error"]["code"], "lock_held", "{conflict}");
+    assert_eq!(conflict["error"]["details"]["holder_role"], role);
+    assert_eq!(conflict["error"]["details"]["status"], "held");
+    let release = uuid::Uuid::new_v4().to_string();
+    let released = holder.agent(&["lock", "release", key, "--operation-id", &release], "");
+    assert_eq!(released["released"], true);
+    assert_eq!(lock(guest)["ok"], true);
+    assert_eq!(
+        holder.memory_tool(
+            "postquay_lock",
+            serde_json::json!({
+                "action":"release", "key":key, "operation_id":release,
+            })
+        ),
+        released
+    );
+    assert_eq!(lock(holder)["error"]["code"], "lock_held");
+    let audit: (String, i64, bool) = server
+        .open_db()
+        .query_row(
+            "SELECT holder_role, holder_epoch, actor_account_id <> '' FROM fleet_lock_releases",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(audit, (role.into(), 1, true));
+
+    let pool = "story-keys:F-Z";
+    let create = [
+        "sequence",
+        "create",
+        pool,
+        "--project",
+        "allocations",
+        "--start",
+        "25",
+        "--prefix",
+        "F-Z",
+        "--json",
+    ];
+    assert_eq!(error_code(&build.run(&create)), "forbidden");
+    text(&lead.run(&create));
+    let operations = [
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    ];
+    let take = |home: &Computer, operation: &str| {
+        home.agent(
+            &[
+                "sequence",
+                "take",
+                pool,
+                "--operation-id",
+                operation,
+                "--count",
+                "2",
+            ],
+            "",
+        )
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| take(&lead, &operations[0]));
+        let second = take(&build, &operations[1]);
+        (first.join().unwrap(), second)
+    });
+    let mut values = [
+        (
+            first["first"].as_i64().unwrap(),
+            first["last"].as_i64().unwrap(),
+        ),
+        (
+            second["first"].as_i64().unwrap(),
+            second["last"].as_i64().unwrap(),
+        ),
+    ];
+    values.sort();
+    assert_eq!(values, [(25, 26), (27, 28)]);
+    let labels = if first["first"] == 25 {
+        &first["labels"]
+    } else {
+        &second["labels"]
+    };
+    assert_eq!(labels, &serde_json::json!(["F-Z025", "F-Z026"]));
+    let server = server.restart();
+    assert_eq!(take(&lead, &operations[0]), first);
+    assert_eq!(take(&build, &operations[1]), second);
+    let mismatch = build.run(&[
+        "run",
+        env!("CARGO_BIN_EXE_postquay"),
+        "agent",
+        "sequence",
+        "take",
+        pool,
+        "--operation-id",
+        &operations[1],
+        "--count",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(error_code(&mismatch), "operation_conflict");
+    text(&lead.run(&create));
+    assert_eq!(take(&lead, &uuid::Uuid::new_v4().to_string())["first"], 29);
+
+    text(&lead.run(&["project", "create", "isolated", "--agent", "lead"]));
+    text(&lead.run(&[
+        "sequence",
+        "create",
+        pool,
+        "--project",
+        "isolated",
+        "--start",
+        "1",
+        "--json",
+    ]));
+    let next: i64 = server
+        .open_db()
+        .query_row(
+            "SELECT last_value FROM fleet_sequence_pools s JOIN projects p USING(project_id)
+         WHERE p.name = 'isolated' AND s.name = ?1",
+            [pool],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(next, 0);
+}
