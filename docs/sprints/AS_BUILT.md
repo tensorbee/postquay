@@ -114,3 +114,5 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S22 · [F-109 First-run and coordinator conversation pilot](as-built/S22/F-109.md) · 2027-01-01
 - S23 · [F-111 Expert UX audit and usability baseline](as-built/S23/F-111.md) · 2027-01-01
 - S23 · [F-112 Project navigation and visual hierarchy](as-built/S23/F-112.md) · 2027-01-01
+- S23 · [F-113 Setup, CLI and guide usability](as-built/S23/F-113.md) · 2027-01-01
+- S23 · [F-114 Improve chat, review and approval interactions](as-built/S23/F-114.md) · 2027-01-01

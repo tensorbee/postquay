@@ -119,6 +119,6 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-111 | Expert UX audit and usability baseline | S23 | M | done | - | F-104, F-109 |
 | F-112 | Project navigation and visual hierarchy | S23 | M | done | - | F-111 |
 | F-113 | Setup, CLI and guide usability | S23 | M | done | - | F-105, F-111 |
-| F-114 | Improve chat, review and approval interactions | S23 | L | pending | - | F-107, F-108, F-110, F-112 |
+| F-114 | Improve chat, review and approval interactions | S23 | L | done | - | F-107, F-108, F-110, F-112 |
 | F-115 | Accessibility and responsive usability checks | S23 | M | pending | - | F-112, F-113, F-114 |
 | F-116 | Usability retest and final fixes | S23 | M | pending | - | F-113, F-114, F-115 |

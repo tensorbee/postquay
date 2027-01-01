@@ -116,3 +116,5 @@ Generated from done stories and completion records.
 | F-109 | First-run and coordinator conversation pilot | S22 | M | not measured | 2027-01-01 |
 | F-111 | Expert UX audit and usability baseline | S23 | M | not measured | 2027-01-01 |
 | F-112 | Project navigation and visual hierarchy | S23 | M | not measured | 2027-01-01 |
+| F-113 | Setup, CLI and guide usability | S23 | M | not measured | 2027-01-01 |
+| F-114 | Improve chat, review and approval interactions | S23 | L | not measured | 2027-01-01 |

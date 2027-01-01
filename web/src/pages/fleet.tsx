@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react'
 import { ProjectInstruction } from '@/components/project-instruction'
-import { CoordinatorChat } from '@/components/coordinator-chat'
+import { CoordinatorChat, type ChatDraft } from '@/components/coordinator-chat'
 import { Copy } from '@/components/copy'
 import { Link } from '@/components/link'
 import { Page } from '@/components/layout'
@@ -38,7 +38,13 @@ type View = {
 }
 type SearchHit = { kind: string; id: string; title: string; snippet: string; channel_id: string | null }
 
-export function Fleet({ project, me }: { project?: string; me: Me }) {
+type ChatDrafts = Record<string, ChatDraft>
+type SetChatDrafts = Dispatch<SetStateAction<ChatDrafts>>
+
+export function Fleet({ project, me, chatDrafts, setChatDrafts }: {
+  project?: string; me: Me; chatDrafts?: ChatDrafts; setChatDrafts?: SetChatDrafts
+}) {
+  const [localDrafts, setLocalDrafts] = useState<ChatDrafts>({})
   const { data, error } = useData<{ projects: string[] }>('/fleet')
   const selected = project ?? data?.projects[0]
   return (
@@ -53,16 +59,33 @@ export function Fleet({ project, me }: { project?: string; me: Me }) {
           </select>
         </label>
       ) : data ? <p>No fleet projects are available.</p> : null}
-      {selected ? <FleetProject key={selected} project={selected} me={me} /> : null}
+      {selected ? <FleetProject key={selected} project={selected} me={me}
+        draft={(chatDrafts ?? localDrafts)[`/fleet/${encodeURIComponent(selected)}`]}
+        setChatDrafts={setChatDrafts ?? setLocalDrafts} /> : null}
     </Page>
   )
 }
 
-function FleetProject({ project, me }: { project: string; me: Me }) {
+function FleetProject({ project, me, draft, setChatDrafts }: {
+  project: string; me: Me; draft?: ChatDraft; setChatDrafts: SetChatDrafts
+}) {
   const path = `/fleet/${encodeURIComponent(project)}`
-  const { data, error, reload } = useData<View>(path)
+  const { data, error, refused, reload } = useData<View>(path)
   const promotion = useAction()
   const [chatOpen, setChatOpen] = useState<boolean | null>(null)
+  const changeDraft = useCallback((update: (current?: ChatDraft) => ChatDraft | undefined) => {
+    setChatDrafts(previous => {
+      const next = update(previous[path])
+      if (next === previous[path]) return previous
+      const drafts = { ...previous }
+      if (next) drafts[path] = next
+      else delete drafts[path]
+      return drafts
+    })
+  }, [path, setChatDrafts])
+  useEffect(() => {
+    if (refused || (data && !data.can_send) || !me.can_change) changeDraft(() => undefined)
+  }, [refused, data, me.can_change, changeDraft])
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void reload()
@@ -112,7 +135,8 @@ function FleetProject({ project, me }: { project: string; me: Me }) {
           </Button>
           {chatOpen !== null ? (
             <div hidden={!chatOpen}>
-              <CoordinatorChat path={path} project={project} coordinator={coordinator} open={chatOpen} />
+              <CoordinatorChat path={path} project={project} coordinator={coordinator} open={chatOpen}
+                draft={draft} changeDraft={changeDraft} />
             </div>
           ) : null}
         </div>

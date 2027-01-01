@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Problem } from '@/components/ui/field'
-import { ApiError, api, useAction, useData } from '@/lib/api'
+import { ApiError, api, isWithdrawn, useAction, useData } from '@/lib/api'
 import { hasGuardedContent } from '@/lib/content-guard'
 import { stripBidi } from '@/lib/utils'
 
@@ -22,6 +22,7 @@ type Request = {
 }
 type Conversation = { requests: Request[]; has_more: boolean }
 type Send = { operation_id: string; subject: string; body: string }
+export type ChatDraft = { body: string; attempt?: Send }
 
 function Time({ value }: { value: string }) {
   return <time dateTime={value}>{new Date(value).toLocaleString()}</time>
@@ -56,21 +57,39 @@ function RequestItem({ item }: { item: Request }) {
 }
 
 export function CoordinatorChat({
-  path, project, coordinator, open,
+  path, project, coordinator, open, draft, changeDraft,
 }: {
   path: string
   project: string
   coordinator: { role: string; status: string } | null
   open: boolean
+  draft?: ChatDraft
+  changeDraft: (update: (current?: ChatDraft) => ChatDraft | undefined) => void
 }) {
   const endpoint = `${path}/conversation`
   const { data, error, refused, reload, replace } = useData<Conversation>(endpoint)
   const { busy, error: sendError, run } = useAction()
-  const [draft, setDraft] = useState('')
-  const [attempt, setAttempt] = useState<Send>()
+  const body = draft?.body ?? ''
+  const attempt = draft?.attempt
   const [status, setStatus] = useState('')
   const editor = useRef<HTMLTextAreaElement>(null)
   const sending = useRef(false)
+  const observed = useRef<Map<string, Request['state']>>(undefined)
+
+  useEffect(() => {
+    if (refused) changeDraft(() => undefined)
+  }, [refused, changeDraft])
+
+  useEffect(() => {
+    if (!data) return
+    const earlier = observed.current
+    observed.current = new Map(data.requests.map(item => [item.request_id, item.state]))
+    const updated = data.requests.find(item => {
+      const before = earlier?.get(item.request_id)
+      return before && before !== item.state && item.state !== 'saved'
+    })
+    if (updated) setStatus(updated.state === 'replied' ? 'Coordinator reply received.' : 'Coordinator acknowledged a request.')
+  }, [data])
 
   useEffect(() => {
     if (!open) return
@@ -81,13 +100,15 @@ export function CoordinatorChat({
     return () => window.clearInterval(timer)
   }, [open, reload])
 
-  const oversized = new TextEncoder().encode(draft).length > BODY_LIMIT
-  const guarded = hasGuardedContent(draft)
+  const oversized = new TextEncoder().encode(body).length > BODY_LIMIT
+  const guarded = hasGuardedContent(body)
   const submit = (body: string, subject: string) => {
     if (sending.current) return
     const request = attempt ?? { operation_id: crypto.randomUUID(), subject, body }
     if (!request.body.trim() || oversized || guarded) return
-    setDraft(request.body)
+    changeDraft(() => ({ body: request.body, attempt: request }))
+    const settle = (next?: ChatDraft) => changeDraft(current =>
+      current?.attempt?.operation_id === request.operation_id ? next : current)
     setStatus('')
     sending.current = true
     void run(async () => {
@@ -95,16 +116,14 @@ export function CoordinatorChat({
         const answer = await api<{ request: Request }>('POST', endpoint, request)
         const earlier = data?.requests.filter(item => item.request_id !== answer.request.request_id) ?? []
         replace({ requests: [answer.request, ...earlier], has_more: data?.has_more ?? false })
-        setDraft('')
-        setAttempt(undefined)
+        settle()
         setStatus('Request saved.')
         void reload()
       } catch (cause) {
         if (cause instanceof ApiError && ['offline', 'unknown'].includes(cause.code)) {
-          setAttempt(request)
           throw new Error('The server did not confirm the send. Retry this request to check whether it was saved.')
         }
-        setAttempt(undefined)
+        settle(isWithdrawn(cause) ? undefined : { body: request.body })
         throw cause
       } finally {
         sending.current = false
@@ -125,11 +144,14 @@ export function CoordinatorChat({
       {!refused ? (
         <form className="grid gap-3" onSubmit={(event) => {
           event.preventDefault()
-          submit(draft, 'Operator request')
+          submit(body, 'Operator request')
         }}>
           <label className="grid gap-2">
             Message to the project coordinator
-            <textarea ref={editor} value={draft} onChange={(event) => setDraft(event.target.value)}
+            <textarea ref={editor} value={body} onChange={(event) => {
+              const value = event.target.value
+              changeDraft(() => value ? { body: value } : undefined)
+            }}
               readOnly={busy || !!attempt} rows={4} aria-describedby={guarded || oversized ? 'coordinator-draft-problem' : undefined}
               className="w-full min-w-0 rounded-control border border-edge bg-white p-2" />
           </label>
@@ -139,13 +161,13 @@ export function CoordinatorChat({
             </p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="submit" disabled={busy || !draft.trim() || guarded || oversized}>
+            <Button type="submit" disabled={busy || !body.trim() || guarded || oversized}>
               {attempt ? 'Retry request' : 'Send to coordinator'}
             </Button>
-            <Button type="button" disabled={busy || !!attempt || !!draft.trim()}
+            <Button type="button" disabled={busy || !!attempt || !!body.trim()}
               onClick={() => submit(STATUS_REQUEST, 'Project status')}>Ask for status</Button>
           </div>
-          <Problem>{sendError}</Problem>
+          <Problem>{sendError ?? (attempt && !busy ? 'Retry this request to recover its original send.' : undefined)}</Problem>
         </form>
       ) : null}
       <div aria-live="polite" aria-atomic="true">{status}</div>

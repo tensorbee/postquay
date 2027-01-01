@@ -3,6 +3,7 @@ import { StrictMode, useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './app.css'
 import { Frame, Page, Welcome } from './components/layout'
+import type { ChatDraft } from './components/coordinator-chat'
 import { Link } from './components/link'
 import { Button } from './components/ui/button'
 import { Problem } from './components/ui/field'
@@ -137,6 +138,7 @@ export function SignedIn({
   const waiting = useData<{ approvals: Approval[] }>('/approvals')
   const { reload } = waiting
   const [told, setTold] = useState(!switched)
+  const [chatDrafts, setChatDrafts] = useState<Record<string, ChatDraft>>({})
   useEffect(() => {
     const again = () => void reload()
     window.addEventListener('focus', again)
@@ -153,7 +155,7 @@ export function SignedIn({
     '/computers': () => <Computers me={me} />,
     '/settings': () => <Settings me={me} state={state} onChanged={onChanged} />,
     '/': () => <Channels />,
-    '/fleet': () => <Fleet me={me} />,
+    '/fleet': () => <Fleet me={me} chatDrafts={chatDrafts} setChatDrafts={setChatDrafts} />,
     '/setup': () => (
       <Page title="This server is already set up">
         <Link className="font-semibold underline" href="/">
@@ -205,7 +207,7 @@ export function SignedIn({
       ) : actionApproval ? (
         <ActionApprove key={actionApproval} id={actionApproval} me={me} state={state} />
       ) : fleet ? (
-        <Fleet key={fleet} project={fleet} me={me} />
+        <Fleet key={fleet} project={fleet} me={me} chatDrafts={chatDrafts} setChatDrafts={setChatDrafts} />
       ) : channel ? (
         <Channels channelId={channel} />
       ) : (
