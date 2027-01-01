@@ -218,6 +218,25 @@ fn a_server_trim_retires_content_and_keeps_content_free_records() {
         message_ids.push((message_id, operation_id, subject, body));
     }
 
+    let (status, decision) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/decisions"),
+        &json!({"session_id":session,"scope":"channel","input":{
+            "action":"pin","operation_id":Uuid::new_v4().to_string(),
+            "decision":"searchabletrim marker for decision","source_thread":message_ids[0].0,
+        }}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{decision}");
+    let index_count = || -> i64 {
+        support::server::open_db(server.database()).query_row(
+            "SELECT count(*) FROM fleet_audit_text WHERE fleet_audit_text MATCH 'synthetic OR searchabletrim'",
+            [],
+            |row| row.get(0),
+        ).expect("indexed fixture rows")
+    };
+    assert_eq!(index_count(), 3);
+
     let (status, preview) = history_preview(
         &server,
         &admin_token,
@@ -316,6 +335,15 @@ fn a_server_trim_retires_content_and_keeps_content_free_records() {
     assert_eq!(terminal["outcome"].as_str(), Some("completed"));
     assert_eq!(terminal["committed"]["threads"].as_i64(), Some(2));
     assert_eq!(terminal["committed"]["messages"].as_i64(), Some(2));
+    assert_eq!(index_count(), 0);
+    let (status, reply) = post(
+        server.address,
+        "/v1/projects/fleet",
+        &json!({"action":"audit","input":{"kind":"export","thread_id":message_ids[0].0}}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 404, "{reply}");
+
     assert_eq!(terminal["report"]["live_rows"].as_i64(), Some(0));
     assert_eq!(
         terminal["report"]["offline_copies"].as_str(),

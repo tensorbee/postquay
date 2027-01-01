@@ -20126,6 +20126,18 @@ fn fleet_command(
         let action = field(input, "action")?;
         let project = input["project"].as_str().unwrap_or_default();
         let request = match action {
+            "audit" => {
+                reject_fields(input, &["action", "input"])?;
+                let request: crate::server::fleet_audit::Request =
+                    serde_json::from_value(input["input"].clone())
+                        .map_err(|_| ErrorBody::invalid_payload())?;
+                if let crate::server::fleet_audit::Request::Search { query, .. } = request {
+                    crate::content_guard::Policy::default()
+                        .scan(crate::content_guard::Field::Body, &query, None)
+                        .map_err(|violation| violation.error())?;
+                }
+                WorkerRequest::Fleet(input.clone())
+            }
             "content_policy_set" => {
                 let rules: crate::content_guard::Rules =
                     serde_json::from_value(input["policy"].clone())
@@ -20158,14 +20170,14 @@ fn fleet_command(
                 project: project.to_owned(),
                 view: action == "view",
                 mutating: match (action, input["operation"]["kind"].as_str()) {
-                    ("view", _) | ("mobility", Some("brief" | "lock_inspect")) => false,
+                    ("view" | "audit", _) | ("mobility", Some("brief" | "lock_inspect")) => false,
                     ("mobility", Some("checklist")) => {
                         input["operation"]["input"]["action"] != "list"
                     }
                     _ => true,
                 },
                 attach: action == "attach",
-                mobility: matches!(action, "mobility" | "content_policy_set"),
+                mobility: matches!(action, "mobility" | "content_policy_set" | "audit"),
             },
         })
     })();

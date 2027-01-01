@@ -187,6 +187,12 @@ Collision-Free Monorepo Rules:
 - Before compacting or ending your session, run `postquay agent handoff --note "..."`.
 ```
 
+To trace an earlier ruling, run `postquay search "blue plan" --project clinical-imaging --json`.
+Search includes retained messages, decisions, handoffs and lease handovers that the signed-in
+profile can see. A hit can name its source thread. Export that thread with
+`postquay thread THREAD_ID --export md > thread.md`. The export includes retained visible
+messages, omits inaccessible references and refuses documents larger than 256 KiB.
+
 ### 4.3 Cloud Infrastructure / IaC Lane (`build` on `acme-infra`)
 
 ```markdown

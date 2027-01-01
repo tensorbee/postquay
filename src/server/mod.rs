@@ -24,6 +24,7 @@ pub mod duties;
 pub mod error;
 pub mod events;
 mod fleet;
+pub(crate) mod fleet_audit;
 pub mod fs;
 pub mod http;
 pub(crate) mod init;

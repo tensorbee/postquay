@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod antigravity_acp;
 mod console;
 mod fleet;
+mod fleet_audit;
 mod fleet_mobility;
 mod onboard;
 mod operator_coordination;
@@ -336,6 +337,7 @@ enum Route {
         heartbeat_seconds: Option<u64>,
     },
     AgentFleet(Value),
+    FleetAudit(fleet_audit::Options),
     AgentFleetRequest(&'static str),
     AgentSyncCheckGit {
         repo: Option<String>,
@@ -666,6 +668,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentSyncCheckGit { repo, branch } => {
             touched_paths::from_git(session.as_deref(), repo.as_deref(), branch.as_deref())
         }
+        Route::FleetAudit(options) => fleet_audit::run(options),
         Route::AgentFleet(operation) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -1058,6 +1061,8 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "history"
                         | "coordination"
                         | "fleet"
+                        | "search"
+                        | "thread"
                         | "project"
                         | "skills"
                         | "wake"
@@ -1126,6 +1131,9 @@ fn route(args: &[String], has_session: bool) -> Route {
             fleet_mobility::route(first, rest)
         }
         [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
+        [first, rest @ ..] if matches!(first.as_str(), "search" | "thread") => {
+            fleet_audit::route(first, rest)
+        }
         [first, rest @ ..] if first == "policy" => fleet::policy_route(rest),
         [first, rest @ ..] if first == "project" => fleet::route(rest, true),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
@@ -6570,6 +6578,8 @@ Project fleets:
   postquay policy set --stdin [--project NAME] [--profile NAME] [--json]
   postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
   postquay fleet [--project NAME] [--profile NAME] [--json]
+  postquay search QUERY [--project NAME] [--profile NAME] [--limit N] [--json]
+  postquay thread ID --export md [--profile NAME]
   postquay role claim ROLE --project NAME [--force-handover] [--harness NAME]
                          [--resume-command COMMAND] [--operation-id ID] [--json]
   postquay role ack SEQ [--json]

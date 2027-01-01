@@ -2331,6 +2331,16 @@ fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() 
         "--json",
     ];
     let moved: Value = serde_json::from_str(&text(&replacement.run(&command))).unwrap();
+    let history: Value = serde_json::from_str(&text(&replacement.run(&[
+        "search",
+        "lease handover",
+        "--project",
+        "launch-fleet",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(history["data"]["hits"][0]["kind"], "lease");
+    assert_eq!(history["data"]["hits"][0]["id"], "infra/2");
     assert_eq!(moved["data"]["lease_epoch"], 2);
     assert_eq!(
         moved["data"]["acknowledged_seq"]
@@ -2864,6 +2874,21 @@ fn pinned_decisions_keep_provenance_and_scope_through_supersession() {
         1
     );
 
+    let found: Value = serde_json::from_str(&text(&home.run(&[
+        "search",
+        "blue plan",
+        "--project",
+        "fixture-decisions",
+        "--json",
+    ])))
+    .unwrap();
+    let hit = &found["data"]["hits"][0];
+    assert_eq!(hit["kind"], "decision");
+    assert_eq!(hit["id"], pinned["decision_id"]);
+    assert_eq!(hit["thread_id"], thread);
+    let markdown = text(&home.run(&["thread", thread, "--export", "md"]));
+    assert!(markdown.starts_with("# Thread "));
+    assert!(markdown.contains("Use the disposable checklist."));
     let blocked = home.run_in(
         home.folder.path(),
         &[
@@ -3205,6 +3230,19 @@ fn role_brief_and_handoff_survive_restart_and_harness_rotation() {
     assert_eq!(
         after,
         lead.memory_tool("postquay_brief", serde_json::json!({}))
+    );
+    let notes: Value = serde_json::from_str(&text(&lead.run(&[
+        "search",
+        "current synthetic handoff",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(notes["data"]["hits"][0]["kind"], "handoff");
+    assert!(
+        notes["data"]["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Current synthetic handoff")
     );
     let peer_context = peer.agent(&["brief", "--format", "json"], "");
     assert!(peer_context["latest_handoff"].is_null());
