@@ -486,6 +486,23 @@ postquay wake status --channel NAME --json</pre>
 <p>Update and rollback affect the installation on this computer. Keep the local daemon and device controls in the CLI. If a local retention preview goes stale, run it again and compare the new counts.</p>
 </section>
 
+<section id="github-bridge">
+<h2>Optional GitHub PR and CI bridge</h2>
+<p>Add one <code>[[github_bridge]]</code> entry to the server configuration for each repository you want to follow. Use a fine-grained read-only token for pull requests and checks. Save it in an owner-only file, set <code>token_file</code> to its absolute path, and restart the server.</p>
+<pre tabindex="0" aria-label="Example GitHub bridge configuration">[[github_bridge]]
+name = "fixture-feed"
+organisation = "00000000-0000-4000-8000-0000000000a1"
+project = "clinical-imaging"
+repository = "example-org/example-repo"
+sender = "infra"
+reviewer_role = "int"
+token_file = "/var/lib/postquay/secrets/github-pull-reader"
+poll_seconds = 60</pre>
+<p>The project selects its fleet channel. The sender must be an active human project administrator with channel administration access. Updates reach the reviewer role by default. Set <code>topic</code> to a project topic with subscribers to route PR and CI status there. Review requests still go to the reviewer role.</p>
+<p>The server polls recent pull requests and their open heads over the outbound HTTPS API. Conditional requests and rate-limit retry deadlines survive server restarts. The bridge publishes PR open and merge notices and completed check results using the normal durable inbox. It uses fixed status text with repository and numeric PR identifiers or abbreviated commit IDs.</p>
+<p>For an HTTPS deployment, optionally set <code>webhook_secret_file</code> to a separate private secret file. Configure the provider to send pull request and check run events as JSON to <code>/v1/integrations/github/fixture-feed</code>, replacing <code>fixture-feed</code> with the configured name. The endpoint checks the SHA-256 HMAC and repository before processing an event. Polling and the webhook share delivery receipts.</p>
+</section>
+
 <section id="agents">
 <h2>7. Using Postquay with coding agents</h2>
 
@@ -1025,7 +1042,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 and Apple Silicon macOS (2026-12-31) are passed by local tests. Linux arm64, Intel macOS, <code>macos-native</code> CI, reboot login and remote HTTPS server tests remain pending. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>Check the current versions against the migration gate (server schema 49 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
+<p>Check the current versions against the migration gate (server schema 50 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
 </section>
 
 <section id="revision-reviews">

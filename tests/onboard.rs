@@ -7,6 +7,8 @@
 
 #[path = "support/git.rs"]
 mod fixture_git;
+#[path = "support/github_stub.rs"]
+mod github_stub;
 mod support;
 #[path = "support/terminal.rs"]
 mod terminal;
@@ -4129,4 +4131,255 @@ fn cockpit_delivery_wakes_the_waiting_role() {
         thread["messages"][0]["body"],
         "Synthetic build checkpoint is open."
     );
+}
+
+fn wait_for_fixture(mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn configure_fixture_bridge(
+    config: &Path,
+    stub: &github_stub::Stub,
+    project: &str,
+    sender: &str,
+    reviewer: &str,
+    webhook: bool,
+) {
+    let directory = config.parent().unwrap();
+    let token_file = directory.join("fixture-github-token");
+    let secret_file = directory.join("fixture-github-webhook");
+    for (path, secret) in [
+        (&token_file, github_stub::TOKEN),
+        (&secret_file, github_stub::SECRET),
+    ] {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        writeln!(file, "{secret}").unwrap();
+    }
+    let mut config = fs::OpenOptions::new().append(true).open(config).unwrap();
+    writeln!(
+        config,
+        r#"
+[[github_bridge]]
+name = "fixture-provider"
+organisation = "{ORG}"
+project = "{project}"
+repository = "fixture-owner/fixture-repo"
+sender = "{sender}"
+reviewer_role = "{reviewer}"
+api_origin = "http://{}"
+poll_seconds = 1
+token_file = {token_file:?}"#,
+        stub.address
+    )
+    .unwrap();
+    if webhook {
+        writeln!(config, "webhook_secret_file = {secret_file:?}").unwrap();
+    }
+}
+
+#[test]
+fn github_bridge_resumes_conditional_polling_and_wakes_the_reviewer() {
+    if !inside_disposable_keyring(
+        "github_bridge_resumes_conditional_polling_and_wakes_the_reviewer",
+    ) {
+        return;
+    }
+    use serde_json::json;
+    use std::time::Duration;
+
+    unlock_keyring();
+    let stub = github_stub::Stub::start();
+    let (server, origin) = start_server();
+    let reviewer = Computer::new();
+    text(&reviewer.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&reviewer.run(&["project", "create", "bridge-fleet", "--agent", "review"]));
+    text(&reviewer.run(&[
+        "here",
+        "--project",
+        "bridge-fleet",
+        "--role",
+        "review",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    server.pin_origin_as(&config, "https://comms.example.test");
+    configure_fixture_bridge(&config, &stub, "bridge-fleet", "review", "review", true);
+    let server = server.restart();
+    let origin = format!("http://{}", server.address);
+    wait_for_fixture(|| {
+        stub.requests.lock().unwrap().iter().any(|request| {
+            request.path.contains("/pulls?")
+                && request.status == 304
+                && request.etag.as_deref() == Some("\"00aa\"")
+        })
+    });
+    let mut waiter = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "wait",
+            "--timeout",
+            "20",
+            "--json",
+        ])
+        .current_dir(reviewer.folder.path())
+        .env("POSTQUAY_HOME", reviewer.home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(waiter.try_wait().unwrap().is_none());
+    stub.phase(1);
+    let wake = waiter.wait_with_output().unwrap();
+    assert_eq!(wake.status.code(), Some(10), "{wake:?}");
+    let envelope: Value = serde_json::from_slice(&wake.stdout).unwrap();
+    let message = envelope["data"]["item"]["message_id"].as_str().unwrap();
+    let thread = reviewer.agent(&["thread", message], "");
+    assert_eq!(thread["messages"][0]["subject"], "GitHub PR opened");
+    let count = |server: &TestServer| -> i64 {
+        server
+            .open_db()
+            .query_row("SELECT count(*) FROM github_bridge_deliveries", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    wait_for_fixture(|| count(&server) == 3);
+    wait_for_fixture(|| {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.path.contains("check-runs") && request.status == 304)
+    });
+
+    let history_before_restart = stub.requests.lock().unwrap().len();
+    let (status, first_logs, directory) = server.stop_keep_directory();
+    assert!(status.unwrap().success());
+    let server = TestServer::start(&config, directory);
+    wait_until_ready(server.address);
+    wait_for_fixture(|| {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(history_before_restart)
+            .any(|request| {
+                request.path.contains("/pulls?")
+                    && request.status == 304
+                    && request.etag.as_deref() == Some("\"11aa\"")
+            })
+    });
+    assert_eq!(count(&server), 3);
+
+    stub.phase(2);
+    wait_for_fixture(|| {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.status == 429)
+    });
+    wait_for_fixture(|| {
+        server
+            .open_db()
+            .query_row("SELECT failures FROM github_bridge_poll", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or_default()
+            > 0
+    });
+    let (status, limited_logs, directory) = server.stop_keep_directory();
+    assert!(status.unwrap().success());
+    let server = TestServer::start(&config, directory);
+    wait_until_ready(server.address);
+    stub.phase(3);
+    wait_for_fixture(|| count(&server) == 6);
+    {
+        let history = stub.requests.lock().unwrap();
+        let limited = history
+            .iter()
+            .position(|request| request.status == 429)
+            .unwrap();
+        assert!(
+            history[limited + 1].at.duration_since(history[limited].at) >= Duration::from_secs(3)
+        );
+        assert!(history.iter().all(|request| request.authorised));
+    }
+
+    let hook = |repository: &str, number: u64| {
+        json!({
+        "repository":{"full_name":repository},"action":"opened",
+        "pull_request":{"number":number,"state":"open","head":{"sha":github_stub::SHA},"title":github_stub::TOKEN},
+    }).to_string()
+    };
+    let client = support::server::agent();
+    let deliver = |body: &str, signature: &str| {
+        let path = format!("{origin}/v1/integrations/github/fixture-provider");
+        let response = client
+            .post(&path)
+            .set("content-type", "application/json")
+            .set("x-github-event", "pull_request")
+            .set("x-hub-signature-256", signature)
+            .send_string(body);
+        match response {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => {
+                let status = response.status();
+                let text = response.into_string().unwrap();
+                assert!(!text.contains(github_stub::TOKEN));
+                assert!(!text.contains(github_stub::SECRET));
+                status
+            }
+            Err(error) => panic!("loopback webhook: {error}"),
+        }
+    };
+    let body = hook("fixture-owner/fixture-repo", 33);
+    assert_eq!(deliver(&body, &github_stub::signed("{}")), 403);
+    let wrong = hook("other-fixture/other-repo", 33);
+    assert_eq!(deliver(&wrong, &github_stub::signed(&wrong)), 404);
+    let replay = hook("fixture-owner/fixture-repo", 32);
+    assert_eq!(deliver(&replay, &github_stub::signed(&replay)), 204);
+    assert_eq!(count(&server), 6);
+    assert_eq!(deliver(&body, &github_stub::signed(&body)), 204);
+    assert_eq!(deliver(&body, &github_stub::signed(&body)), 204);
+    assert_eq!(count(&server), 7);
+
+    stub.phase(4);
+    wait_for_fixture(|| count(&server) == 8);
+    assert!(
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| { request.path.contains("check-runs") && request.status == 429 })
+    );
+    let durable = support::leak::stored(&server.database());
+    let (status, final_logs) = server.stop_gracefully();
+    assert!(status.unwrap().success());
+    for observed in [&first_logs, &limited_logs, &final_logs, &durable] {
+        assert!(!observed.contains(github_stub::TOKEN));
+        assert!(!observed.contains(github_stub::SECRET));
+    }
 }

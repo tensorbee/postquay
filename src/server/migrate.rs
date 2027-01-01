@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 49;
+pub const SCHEMA_VERSION: i64 = 50;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -78,6 +78,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (47, include_str!("schema/047_fleet_audit.sql")),
     (48, include_str!("schema/048_action_approvals.sql")),
     (49, include_str!("schema/049_fleet_operator_sends.sql")),
+    (50, include_str!("schema/050_github_bridge.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -904,6 +905,13 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         ] {
             if !column_exists(connection, table, column)? {
                 missing.push(format!("column {table}.{column}"));
+            }
+        }
+    }
+    if version >= 50 {
+        for name in ["github_bridge_poll", "github_bridge_deliveries"] {
+            if !object_exists(connection, "table", name)? {
+                missing.push(format!("table {name}"));
             }
         }
     }

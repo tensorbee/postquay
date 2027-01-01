@@ -60,7 +60,7 @@ impl Send {
     }
 }
 
-fn targets(
+pub(super) fn targets(
     tx: &Transaction<'_>,
     project: &str,
     channel: &str,
