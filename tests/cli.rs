@@ -76,19 +76,28 @@ fn assert_uuid(value: &Value) {
 }
 
 #[test]
-fn help_lists_supported_commands_and_requires_explicit_demo() {
+fn help_lists_supported_commands() {
     let output = postquay(&["--help"]);
 
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
-    assert!(help.contains("postquay demo"));
-    assert!(help.contains("postquay tui"));
+    assert!(!help.contains("postquay demo"));
+    assert!(!help.contains("postquay tui"));
+    assert!(help.contains("postquay service inspect"));
+    assert!(help.contains("postquay task create"));
+    assert!(help.contains("postquay review show"));
     assert!(help.contains("postquay agent <command> --json"));
     assert!(help.contains("postquay agent send --stdin --json"));
     assert!(help.contains("postquay agent reply --stdin --json"));
     assert!(help.contains("--attach PATH"));
     assert!(help.contains("postquay agent inbox [--open] [--limit N] [--cursor C] --json"));
-    assert!(help.contains("postquay agent wait [--timeout SECS] [--after-seq N] --json"));
+    assert!(
+        help.contains(
+            "postquay agent wait [--heartbeat 30s] [--timeout SECS] [--after-seq N] --json"
+        )
+    );
+    assert!(help.contains("postquay agent ack SEQ [--topic]"));
+    assert!(help.contains("postquay agent topic subscribe TOPIC"));
     assert!(help.contains("postquay agent thread ID [--cursor C] --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
     assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
@@ -401,26 +410,17 @@ fn error_descriptions_do_not_echo_raw_command_or_operation() {
 }
 
 #[test]
-fn live_tui_requires_an_interactive_terminal_and_opens_no_sample_data() {
-    let output = postquay(&["tui"]);
-
-    assert_eq!(output.status.code(), Some(2));
-    let value = envelope(&output);
-    assert_eq!(value["error"]["code"].as_str(), Some("tui_required"));
-    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
-    assert_uuid(&value);
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("SANDBOX"));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanroom"));
-}
-
-#[test]
-fn demo_requires_an_interactive_terminal_and_opens_no_sample_data() {
-    let output = postquay(&["demo"]);
-
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("interactive terminal"));
-    assert!(output.stdout.is_empty());
+fn retired_commands_give_cli_and_web_guidance() {
+    for command in ["tui", "demo"] {
+        let output = postquay(&[command]);
+        assert_eq!(output.status.code(), Some(2));
+        let value = envelope(&output);
+        assert_eq!(value["error"]["code"], "unsupported_command");
+        let guidance = value["error"]["description"].as_str().expect("guidance");
+        assert!(guidance.contains("postquay web"));
+        assert!(guidance.contains("postquay service inspect"));
+        assert_uuid(&value);
+    }
 }
 
 #[test]

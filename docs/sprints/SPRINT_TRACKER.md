@@ -87,3 +87,9 @@ Generated from done stories and completion records.
 | F-081 | Findings, verdicts and re-review | S16 | L | not measured | 2026-12-31 |
 | F-082 | Review queue and evidence export | S16 | M | not measured | 2026-12-31 |
 | F-083 | Local and cross-machine review pilot | S16 | M | not measured | 2026-12-31 |
+| F-084 | Retire TUI and Python preview with CLI and web parity | S17 | M | not measured | 2026-12-31 |
+| F-085 | One-command server Docker/binary setup and harness onboarding | S17 | M | not measured | 2026-12-31 |
+| F-086 | Multi-repo project fleets and durable role leases | S17 | L | not measured | 2026-12-31 |
+| F-087 | Atomic cross-machine role handover and durable coordinator failover | S17 | L | not measured | 2027-01-01 |
+| F-088 | Universal wake-up bridge, active job telemetry and topic routing | S17 | M | not measured | 2027-01-01 |
+| F-089 | Pre-send security, secret, PHI and style guardrails | S17 | M | not measured | 2027-01-01 |

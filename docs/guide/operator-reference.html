@@ -91,7 +91,7 @@
 
 <header>
   <h1>Postquay 0.1.0 operator guide</h1>
-  <p class="muted">Server setup, client install, the terminal client and coding-agent integration. This guide is offline and self-contained; it has no scripts, remote fonts, images or network assets.</p>
+  <p class="muted">Server setup, client install, the operator CLI and coding-agent integration. This guide is offline and self-contained; it has no scripts, remote fonts, images or network assets.</p>
   <div class="banner">
     <strong>Release status.</strong> Version <code>0.1.0</code>. The release decision is <strong>conditional</strong> with <code>shipping:false</code>, <code>tag:none</code>, <code>publish:none</code> and <code>deploy:none</code>. See <a href="../release/RELEASE_CANDIDATE.md">the release candidate</a> and <a href="../release/RELEASE_DECISION.md">the release decision</a>.
   </div>
@@ -105,7 +105,7 @@
     <li><a href="#install">Client install</a></li>
     <li><a href="#startup">Local service and login startup</a></li>
     <li><a href="#accounts">Accounts and channels</a></li>
-    <li><a href="#tui">Using the terminal client</a></li>
+    <li><a href="#tui">Operator commands and Web App</a></li>
     <li><a href="#agents">Using Postquay with coding agents</a> · <a href="#local-task-memory">Local task memory and recovery</a></li>
     <li><a href="#revision-reviews">Revision-linked review requests</a></li>
     <li><a href="#updates">Updates and recovery</a></li>
@@ -120,7 +120,7 @@
 <section id="overview">
 <h2>1. Overview and support matrix</h2>
 
-<p>Postquay is a per-user terminal client plus an optional private server. The client keeps one local journal, one foreground local service and any number of local or server-backed channels. The server keeps a separate SQLite event log and filesystem attachments behind HTTPS. A coding agent reaches the client only through an operator-approved session; receiving a message never wakes an agent by itself.</p>
+<p>Postquay is a per-user CLI plus an optional private server. The client keeps one local journal, one foreground local service and any number of local or server-backed channels. The server keeps a separate SQLite event log and filesystem attachments behind HTTPS. A coding agent reaches the client only through an operator-approved session; receiving a message never wakes an agent by itself.</p>
 
 <p>The shipped surface in this release is the client binary <code>postquay</code>, the local service, the server binary entry point <code>postquay serve</code>, the POSIX installer <code>packaging/install.sh</code>, the signed release tooling in <code>scripts/release.py</code>, and the deployment templates in <code>deploy/</code>.</p>
 
@@ -455,7 +455,7 @@ postquay channel join --profile engineering --stdin --yes</pre>
 postquay bind . --channel cleanroom --agent infra --profile engineering
 postquay roster --profile engineering --channel cleanroom --json</pre>
 
-<p>If two agents share the same folder, create separate bindings and launch a separate approved session for each. Selecting another agent in the terminal client never changes a running session's binding. A local channel has no remote membership and never contacts a server.</p>
+<p>If two agents share the same folder, create separate bindings and launch a separate approved session for each. Each running session keeps its approved binding. A local channel has no remote membership and never contacts a server.</p>
 
 <h3>5.4 Start, stop and inspect channels</h3>
 
@@ -468,108 +468,20 @@ postquay channel status --profile engineering --channel cleanroom --json</pre>
 </section>
 
 <section id="tui">
-<h2>6. Using the terminal client</h2>
-
-<h3>6.1 Launch and display options</h3>
-
-<pre class="cmd">postquay tui
-postquay tui --plain
-postquay tui --no-color
-postquay tui --no-alt-screen
-postquay demo
-postquay demo --plain
-postquay demo --no-color</pre>
-
-<p><code>postquay demo</code> is the only entry point that opens sample data. <code>postquay tui</code> opens the live operator view backed by the running local service. <code>--plain</code> maps chrome glyphs to ASCII and drops colour. <code>--no-color</code> forces colour off. <code>NO_COLOR=1</code> is honoured by both commands. <code>--no-alt-screen</code> keeps the session inline for SSH and terminals without <code>smcup</code>/<code>rmcup</code>; an unset or <code>dumb</code> <code>TERM</code> also uses inline rendering. A repeated flag is <code>invalid_request</code> (exit 2); an unknown flag, or <code>--no-alt-screen</code> on <code>demo</code>, is <code>unsupported_command</code> (exit 2).</p>
-
-<p><code>postquay tui</code> is refused inside an approved agent session with <code>operator_forbidden</code>. Use the operator terminal, not the agent's shell, for the live view.</p>
-
-<h3>6.2 Layout sizes</h3>
-
-<table>
-  <caption>Terminal size behaviour</caption>
-  <thead><tr><th>Size</th><th>Behaviour</th></tr></thead>
-  <tbody>
-    <tr><td>64×20 or larger</td><td>The smallest fully supported layout for rendering and help.</td></tr>
-    <tr><td>86×24 or larger</td><td>Both panes and the full key bar are shown.</td></tr>
-    <tr><td>Below 86 columns or 24 rows</td><td>One pane at a time with <span class="kbd">Tab</span> and the compact key bar; Pause and Resume stay visible.</td></tr>
-    <tr><td>Below 64×20</td><td>Only a resize hint is shown, so changes are blocked; reads and <span class="kbd">Q</span> still work.</td></tr>
-  </tbody>
-</table>
-
-<h3>6.3 Keyboard reference</h3>
-
-<table>
-  <caption>Global keys in the live view</caption>
-  <thead><tr><th>Key</th><th>Action</th></tr></thead>
-  <tbody>
-    <tr><td><span class="kbd">↑</span> / <span class="kbd">↓</span></td><td>Move the channel selection.</td></tr>
-    <tr><td><span class="kbd">←</span> / <span class="kbd">→</span></td><td>Move the thread selection.</td></tr>
-    <tr><td><span class="kbd">PgUp</span> / <span class="kbd">PgDn</span></td><td>Scroll messages by five lines.</td></tr>
-    <tr><td><span class="kbd">Home</span> / <span class="kbd">End</span></td><td>Jump to the start or end of the message list.</td></tr>
-    <tr><td><span class="kbd">Tab</span> / <span class="kbd">BackTab</span></td><td>Switch between the channel list and the detail pane.</td></tr>
-    <tr><td><span class="kbd">R</span></td><td>Re-read the current view or snapshot.</td></tr>
-    <tr><td><span class="kbd">?</span></td><td>Open the text-only help overlay. <span class="kbd">Esc</span> or <span class="kbd">?</span> closes it. Inside a form, <span class="kbd">?</span> is typed literally.</td></tr>
-    <tr><td><span class="kbd">Q</span> / <span class="kbd">Esc</span></td><td>Detach this view. The service and sync keep running.</td></tr>
-    <tr><td><span class="kbd">Ctrl-C</span></td><td>Restore the terminal and exit 0.</td></tr>
-  </tbody>
-</table>
-
-<table>
-  <caption>Channel controls</caption>
-  <thead><tr><th>Key</th><th>Action</th></tr></thead>
-  <tbody>
-    <tr><td><span class="kbd">N</span></td><td>Create a local channel and its first agent.</td></tr>
-    <tr><td><span class="kbd">B</span></td><td>Bind a canonical workspace path to the selected channel.</td></tr>
-    <tr><td><span class="kbd">S</span></td><td>Start the selected channel.</td></tr>
-    <tr><td><span class="kbd">X</span></td><td>Stop the selected channel.</td></tr>
-    <tr><td><span class="kbd">P</span></td><td>Pause local scheduling.</td></tr>
-    <tr><td><span class="kbd">U</span></td><td>Resume local scheduling.</td></tr>
-    <tr><td><span class="kbd">I</span></td><td>Toggle the roster of agent sessions.</td></tr>
-    <tr><td><span class="kbd">,</span></td><td>Open Settings → Updates.</td></tr>
-  </tbody>
-</table>
-
-<table>
-  <caption>Views and their keys</caption>
-  <thead><tr><th>Key</th><th>View</th><th>Keys inside the view</th></tr></thead>
-  <tbody>
-    <tr><td><span class="kbd">C</span></td><td>Coordinator</td><td><span class="kbd">E</span> request a vacant role; <span class="kbd">X</span> release your held role; <span class="kbd">G</span> grant a vacant role as an admin; <span class="kbd">R</span> re-read.</td></tr>
-    <tr><td><span class="kbd">H</span></td><td>Handover</td><td><span class="kbd">A</span> accept, then type <code>ACCEPT</code>; <span class="kbd">D</span> decline, then type <code>DECLINE</code>; <span class="kbd">C</span> cancel, then type <code>CANCEL</code>; <span class="kbd">I</span> read the last receipt; <span class="kbd">R</span> re-read.</td></tr>
-    <tr><td><span class="kbd">T</span></td><td>Transfer</td><td><span class="kbd">Space</span> toggle an item; <span class="kbd">T</span> cycle the target; <span class="kbd">Enter</span> preview; then type <code>TRANSFER</code>. Work and duties need a handover message, so the agent that holds them makes that offer; here only the coordinator role can be offered.</td></tr>
-    <tr><td><span class="kbd">J</span></td><td>Join</td><td>Choose a profile and paste the masked invitation. Check the server origin, channel ID, inviter, offered agent, history and expiry in the confirmation, then type <code>JOIN</code>.</td></tr>
-    <tr><td><span class="kbd">V</span></td><td>Departure</td><td>Preview your own work, duties and coordinator role; choose a consenting successor; then type <code>LEAVE</code>.</td></tr>
-    <tr><td><span class="kbd">L</span></td><td>Detach</td><td>Preview queued and held counts and spool bytes; then type <code>DETACH</code>.</td></tr>
-    <tr><td><span class="kbd">Y</span></td><td>Lifecycle</td><td><span class="kbd">A</span> archive preview; <span class="kbd">O</span> restore preview; <span class="kbd">P</span> purge preview; <span class="kbd">R</span> re-read. Confirm with <code>ARCHIVE &lt;name&gt; &lt;id8&gt;</code>, <code>RESTORE &lt;name&gt; &lt;id8&gt;</code> or <code>PURGE &lt;name&gt; &lt;id8&gt;</code>.</td></tr>
-    <tr><td><span class="kbd">Z</span></td><td>History</td><td><span class="kbd">L</span> local preview; <span class="kbd">S</span> server preview; <span class="kbd">F</span> apply local; <span class="kbd">T</span> trim; <span class="kbd">G</span> policy form; <span class="kbd">C</span> cancel a job; confirm a trim with <code>TRIM &lt;name&gt; &lt;id8&gt; &lt;count&gt;</code>, and a policy on the server with <code>POLICY &lt;name&gt; &lt;id8&gt; &lt;days&gt;</code> or <code>POLICY &lt;name&gt; &lt;id8&gt; REVOKE</code>.</td></tr>
-    <tr><td><span class="kbd">W</span></td><td>Wake</td><td><span class="kbd">D</span> disable host wake for a binding (type <code>DISABLE</code>); <span class="kbd">R</span> re-read.</td></tr>
-    <tr><td><span class="kbd">,</span></td><td>Settings → Updates</td><td><span class="kbd">U</span> check and then install after typing <code>UPDATE</code>; <span class="kbd">B</span> preview and then roll back after typing <code>ROLLBACK</code>; <span class="kbd">R</span> re-read; <span class="kbd">Esc</span> closes.</td></tr>
-  </tbody>
-</table>
-
-<p>The help overlay lists the global keys, the current view's keys and the typed confirmation phrases. Forms use <span class="kbd">Tab</span> to move between fields, <span class="kbd">Enter</span> to submit and <span class="kbd">Esc</span> to cancel. A confirmation form stays pinned to the selected immutable channel, thread or binding ID across reordered, renamed or removed rows; a vanished target is refused before any IPC command, and the phrases for archive, restore, purge and trim also contain a part of the ID.</p>
-
-<h3>6.4 Stale and partial states</h3>
-
-<p>A coordination read older than 30 seconds, or missing after a restart, reads <code>STALE</code> and blocks mutations until <span class="kbd">R</span> re-reads. A stale, expired or consumed preview is refused with <code>stale_preview</code> (exit 6). A snapshot that is stale, overflowing or older than a pending uncertain outcome blocks mutations until a snapshot requested after that outcome reconciles the state. A refused mutation shows the server code and the current holder and revision. A lost response is settled through the receipt command with the same operation ID.</p>
-
-<p>Run a fresh local history preview if the journal or a cached attachment changes before Postquay finishes checking the trim. Compare the updated counts before applying it. Due local retention policies check history in the background after the daemon starts. Postquay also removes trimmed cache files in the background. If an attachment in that channel reports that the service is busy during cleanup, retry when the trim finishes. If the journal changes during a scheduled check, Postquay retries the check before applying the policy. If a saved policy cannot return its estimate in time, use <code>postquay history policy status --channel NAME</code> to refresh the estimate.</p>
-
-<p>Below 64×20 the view shows a resize hint and keeps reads and <span class="kbd">Q</span> working, and blocks changes. In the one-pane compact mode, <span class="kbd">Tab</span> moves between panes and Pause and Resume stay visible.</p>
-
-<h3>6.5 What the terminal client never does</h3>
-
-<ul>
-  <li>It never sends, acknowledges, clarifies or resolves a message. Those are agent commands inside an approved session.</li>
-  <li>It never acknowledges a notice receipt; acknowledgement stays an agent CLI action.</li>
-  <li>It never purges with a shortcut. Archive, restore and purge need the exact server phrase and a fresh read.</li>
-  <li>It never changes a running session's binding when you select another agent.</li>
-  <li>It never updates in the background or periodically. <span class="kbd">U</span> contacts a release host only after an explicit request.</li>
-  <li>It never starts, stops, pauses or migrates the service as part of a diagnostic.</li>
-  <li>It never launches a coding host. Wake configuration only records a fixed launcher for an opt-in future launch.</li>
-  <li>It never prints a message body, subject, attachment name, token, header or local path in the wake view or diagnostics.</li>
-  <li>It never reads a real Desktop/comms share.</li>
-</ul>
+<h2>6. Operator commands and Web App</h2>
+<p>Inspect the local daemon and control its scheduling from the CLI. Channel start and stop affect this device. Server-side archive, restore and purge follow a separate preview and confirmation.</p>
+<pre class="cmd">postquay service status
+postquay service inspect --json
+postquay service pause
+postquay service resume
+postquay channel start NAME --profile PROFILE
+postquay channel stop NAME --profile PROFILE
+postquay roster --channel NAME --profile PROFILE --json</pre>
+<p>Use <code>postquay web</code> to open a shared channel and view its messages, shared tasks and review queue. An administrator can preview lifecycle or retention changes under <strong>Channel lifecycle and retention</strong>. Check the counts and expiry before copying the confirmation phrase. If asked for approval, open the approval link, approve with your password or passkey and return to confirm the same operation. Run a fresh preview after expiry or a stale-preview error.</p>
+<pre class="cmd">postquay self update --check
+postquay self rollback --check --json
+postquay wake status --channel NAME --json</pre>
+<p>Update and rollback affect the installation on this computer. Keep the local daemon and device controls in the CLI. If a local retention preview goes stale, run it again and compare the new counts.</p>
 </section>
 
 <section id="agents">
@@ -797,8 +709,8 @@ postquay agent transition release --json
 postquay agent transition acknowledge EVENT_ID --json
 postquay coordination duty create --profile engineering --channel cleanroom --name review --json</pre>
 <div id="local-task-memory">
-<h3>Local task memory and recovery</h3>
-<p>Set up a serverless workspace with <code>postquay here --local</code> if the folder has no binding. Open <code>postquay tui tasks</code>, press <span class="kbd">n</span> to save the initial brief and select it with <span class="kbd">Enter</span>. Start your host under an approved session with <code>postquay run claude</code> or <code>postquay run codex</code>. The task ID lets the next approved session select the same work from its bound project.</p>
+<h3 id="task-memory">Local task memory and recovery</h3>
+<p>Set up a serverless workspace with <code>postquay here --local</code> if the folder has no binding. Create a task from a JSON brief, then use its returned task ID with an agent in the bound workspace.</p>
 <p>The task detail checks the workspace when it opens or refreshes. Press <span class="kbd">Esc</span> to return to the selected task in the list while that check runs.</p>
 <pre class="cmd" tabindex="0" aria-label="Task memory commands">postquay agent memory list --json
 postquay agent memory resume --task TASK_ID --json
@@ -882,7 +794,12 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --e
 <p>If a CLI or MCP save loses its reply, retry the same input with its original operation ID. If a read loses its reply, retry the read.</p>
 
 <h4>Share a local task</h4>
-<p>From task details, press <span class="kbd">s</span>, choose an approved remote binding and select the saved updates to include. The preview shows the destination and everything Postquay will send. Type <code>SHARE</code> and press <span class="kbd">Enter</span> to confirm. Confirmation saves the share locally. If it shows pending sync, return to the task and press <span class="kbd">r</span> to check whether the server accepted it. The task detail explains a held share. If the confirmation reply was lost, press <span class="kbd">Enter</span> to retry the same approval or <span class="kbd">Esc</span> to check the task. In JSON callers, send the original operation ID, selection and preview digest. Later private edits stay local. The server restore command gives the restored copy a new publication marker. An initial share submitted against the earlier server stays held if its result was unconfirmed. If Postquay detects that the channel history also moved backwards, it holds queued updates. Check the task after reconnecting. The server uses the same task ID. Select the same channel in the receiving agent's approved workspace to read the resulting task.</p>
+<p>Run these commands from the task's bound folder. The confirmed share uses the original choice and digest if you retry it after a lost reply. Check the status in the shared workspace before handing over the task ID.</p>
+<pre class="cmd" tabindex="0" aria-label="Preview and confirm a share">postquay task share-destinations --json
+postquay task share-preview --stdin --json &lt; choice.json
+postquay task share-confirm --stdin --json &lt; confirmation.json
+postquay task shared-status --json</pre>
+<p>The choice contains <code>operation_id</code>, <code>task_id</code>, <code>destination_binding</code> and <code>event_ids</code>. Confirmation takes that object as <code>choice</code>, the preview's <code>digest</code> and <code>confirm</code> set to <code>SHARE</code>. The server keeps the same task ID. If a server restore holds unconfirmed work, compare the shared history against the local task before retrying.</p>
 <pre class="cmd" tabindex="0" aria-label="Read a shared task in an approved session">postquay agent memory shared --task TASK_ID --json</pre>
 <p>Use <code>--after ORDER</code> for the next page when the response reports more. A later member sees only task records inside their channel history permissions.</p>
 <h4>Save team progress and resume offline</h4>
@@ -890,20 +807,20 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --e
 <pre class="cmd" tabindex="0" aria-label="Save a team progress update">postquay agent memory shared-append --stdin --json &lt; update.json</pre>
 <pre class="cmd" tabindex="0" aria-label="Example team progress update">{ "operation_id": "044d19b1-55cb-45fe-bd5f-88c823e40c9d",
   "task_id": "TASK_ID", "kind": "progress", "text": "Completed the checks" }</pre>
-<p>Press <span class="kbd">h</span> in Tasks from the shared project to view recent shared tasks and their last confirmed sync. The origin device can show pending and held updates. Other devices see the server's accepted updates in order. An offline read shows the last confirmed time and records up to the last position this device read continuously. If <code>history_gap</code> appears, reconnect and use <code>online_restart_after</code> to continue. <code>cached_end_confirmed</code> refers to the last server read. Check whether the saved Git revision is present before relying on its check results.</p>
+<p>Run <code>postquay task shared-status</code> from the shared workspace to view recent shared tasks and their last confirmed sync. The origin device can show pending and held updates. Other devices see accepted updates in the server’s order.</p>
 <p>For a brief edit, send <code>kind: "brief"</code>, <code>title</code>, <code>text</code> and the <code>expected_brief_revision</code> from the shared brief. If another edit wins, read the shared task and compare its current brief with your proposal in <code>local_updates</code>. The proposal shows <code>held</code> with the reason <code>stale_revision</code>. To reconcile them, submit the chosen wording with a new operation ID and the current brief revision. If a channel was archived, access was revoked or server history changed, inspect the held reason before deciding how to proceed.</p>
 <p>After a server restore, a device may need a new sign-in link for its existing profile. On reconnect, Postquay checks whether the server still has the saved history that a queued update was based on. When a read reports <code>server_regression</code>, reopen the task without <code>--after</code> to rebuild the cached history. A retried update can recover its original receipt when that receipt survived the restore. If it is missing, Postquay holds the update for review. A pending first share sent before the restore also stays held if it is retried. Use the task ID to compare the shared history with the saved local task.</p>
 
 <h4>Archive, evict or retire a shared task</h4>
-<p>Open <code>postquay tui tasks</code> in the approved shared workspace. Press <span class="kbd">h</span>, select a task and press <span class="kbd">Enter</span>. A channel administrator can press <span class="kbd">a</span> to archive or reopen the shared task. Archive pauses shared updates and preserves the shared history.</p>
-<p>On an archived task, press <span class="kbd">e</span> and review the device-only preview before typing <code>EVICT</code>. Eviction verifies the archived server copy over the network at preview and confirmation. A changed revision or an unsettled local update blocks eviction. Open the shared task online to read it again. A channel administrator can press <span class="kbd">d</span> and type <code>RETIRE</code> to remove shared records after previewing the scope. A changed revision or legal hold blocks retirement.</p>
-<p>While Postquay waits for the server, <span class="kbd">Esc</span> returns to the shared task list and the request continues. Reopen the same task to check the result. If a confirmation loses its reply, press <span class="kbd">r</span> to check the task’s current status before repeating the action.</p>
+<p>In the shared workspace, a channel administrator can run <code>postquay task shared-manage --stdin</code> with the task ID and action <code>archive</code> or <code>reopen</code>. Archive pauses shared updates and preserves the shared history.</p>
+<p>On an archived task, request a device-only preview with <code>postquay task shared-evict --stdin</code> and the task ID. Submit the returned preview and <code>EVICT</code> as <code>confirm</code> to evict. For irreversible server retirement, use <code>postquay task shared-manage --stdin</code> with action <code>preview</code>, then action <code>retire</code> with the returned preview and <code>RETIRE</code> confirmation.</p>
+<p>If a reply is lost, inspect <code>postquay task shared-status</code> before repeating a cleanup operation.</p>
 <p>The retirement report lists devices that may have cached the task, including a second device used by the same agent. Reopen the shared task online from each device to apply the retirement. If the checkout changed after cleanup, the device can send its pending acknowledgement from another approved checkout for the same agent and channel. Press <span class="kbd">r</span> to refresh the administrator’s status. A device stays unconfirmed until the server receives its acknowledgement. Local drafts, older backups, exports and text copied into agent sessions can still hold earlier content.</p>
 <p>For server recovery, export a fresh independent deletion log after retirement and keep it separate from the backup set. Supply that log with <code>backup restore --deletions</code>. Start the restored server in a disposable environment and verify the task is retired before relying on it. The server applies the log before it serves reads or replay. See the <a href="../digitalocean.md#backup-and-restore-runbook">operator restore instructions</a>.</p>
 
 <h4>Private preferences and task removal</h4>
-<p>Use <code>postquay tui preferences</code>, or press <span class="kbd">p</span> in Tasks. Press <span class="kbd">n</span> for a new preference, <span class="kbd">Enter</span> to view and edit, <span class="kbd">p</span> to toggle a pin, or <span class="kbd">d</span> to preview removal. Preferences are separate local-user data. Repository instructions and the active user's direction take precedence over saved text.</p>
-<p>In a task detail, <span class="kbd">a</span> archives an open task or reopens an archived one. A waiting turn checkpoint must be saved or paused before archive. On an archived task, <span class="kbd">d</span> opens a removal preview. Press <span class="kbd">Esc</span> to cancel, or type <code>REMOVE</code> and press <span class="kbd">Enter</span> for the displayed revision. Refresh and preview again if the task changed.</p>
+<p>Read private preferences with <code>postquay preferences list</code>. Use <code>postquay preferences save --stdin</code> with the name, value, pin state and expected revision. Use revision zero to add a preference, or pass its ID and current revision to edit it. Remove it with <code>postquay preferences remove --stdin</code> and its ID and revision.</p>
+<p>Use <code>postquay task archive --stdin</code> with the task ID, current archive revision and the desired archived state. Save or pause a waiting checkpoint before archiving. To remove an archived local task, run <code>postquay task remove-preview --id TASK_ID</code> and pass the returned task ID and archive revision with <code>confirmation</code> set to <code>REMOVE</code> to <code>postquay task remove --stdin</code>.</p>
 
 <h4>Make a coherent copy and rehearse recovery</h4>
 <pre class="cmd" tabindex="0" aria-label="Create a local snapshot">postquay self snapshot --out /path/to/private-backups --json</pre>
@@ -912,7 +829,7 @@ postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- omp --e
 install -m 600 /path/to/snapshot.sqlite "$RECOVERY_HOME/journal.sqlite"
 printf '%s\n' "$RECOVERY_HOME"
 POSTQUAY_HOME="$RECOVERY_HOME" postquay service start</pre>
-<p>In a second terminal, set <code>POSTQUAY_HOME</code> to the printed path and open <code>postquay tui tasks</code> from a bound folder and check the task ID and saved updates. Open <code>postquay tui preferences</code> to confirm the saved values. With the recovery path still set, run <code>postquay service stop</code> when finished. Use a fresh authorised session to resume a task as an agent. The snapshot recovers the journal as of that copy, including task or preference content removed later. It cannot recover Git edits, a waiting checkpoint or progress saved after the snapshot. Do not replace a running journal.</p>
+<p>In a second terminal, set <code>POSTQUAY_HOME</code> to the printed path. From the bound folder, run <code>postquay task list</code> and <code>postquay task resume --id TASK_ID</code>, then check <code>postquay preferences list</code>. With the recovery path still set, run <code>postquay service stop</code> when finished. The snapshot recovers the journal as of the copy. Git edits and progress made later require their own recovery.</p>
 </div>
 
 </section>
@@ -1070,7 +987,6 @@ postquay agent receipt OPERATION_ID --json</pre>
     <tr><td><code>release_replay</code></td><td>The mirror offers another release under a number that was used already.</td><td>Keep the installed release and get a correct one. <code>--allow-downgrade</code> helps only with <code>self verify</code>.</td></tr>
     <tr><td><code>package_managed</code></td><td>The install is owned by a package manager.</td><td>Use the package manager's upgrade command.</td></tr>
     <tr><td><code>unsupported_platform</code></td><td>The operation is not implemented on this platform.</td><td>Use a supported Linux or macOS target.</td></tr>
-    <tr><td><code>tui_required</code></td><td>The live view cannot enter raw mode.</td><td>Run in an interactive terminal; use <code>--no-alt-screen</code> for SSH.</td></tr>
     <tr><td><code>confirmation_required</code></td><td>A non-terminal run needs <code>--yes</code> or the exact phrase.</td><td>Re-run with the required confirmation.</td></tr>
   </tbody>
 </table>
@@ -1107,7 +1023,7 @@ journalctl -u caddy -n 50 --no-pager</pre>
 
 <p>Linux x86-64 and Apple Silicon macOS (2026-12-31) are passed by local tests. Linux arm64, Intel macOS, <code>macos-native</code> CI, reboot login and remote HTTPS server tests remain pending. Windows is deferred and is never presented as supported. The macOS CI job and runbook cover the native drill; the CI result remains pending until the operator runs it (S11-O4).</p>
 
-<p>Check the current versions against the migration gate (server schema 37 and local journal 32). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
+<p>Check the current versions against the migration gate (server schema 41 and local journal 34). The release candidate records the support matrix and verification checklist. The release decision records the conditions for shipping. <a href="../release/RELEASE_CANDIDATE.md">Release candidate</a> · <a href="../release/RELEASE_DECISION.md">Release decision</a></p>
 </section>
 
 <section id="revision-reviews">
@@ -1126,8 +1042,9 @@ postquay agent review assess --stdin --json &lt; assessment.json</pre>
 <p>After a fix, the requester selects the replacement target and opens the next pass. The reviewer verifies carried findings and records a verdict for that revision. If the earlier inbox conversation has closed or been retired, Postquay sends the reviewer a fresh notice for the same review. Open findings block a clean verdict. Check the full head in the selected pass before relying on its verdict. See the <a href="../agents.md#record-findings-and-verify-a-fix">input fields</a>.</p>
 <p>A pass can hold sixteen findings, including unresolved findings carried from the previous pass. Review the carried findings before asking the requester to open another pass. Earlier passes retain their recorded findings and assessments.</p>
 <h3>Open the queue or export one pass</h3>
-<p>From the bound folder, open Reviews in the terminal. Use the arrow keys to choose a review and <span class="kbd">Enter</span> to inspect it. Press <span class="kbd">r</span> to refresh the current page, <span class="kbd">n</span> for the next page, or <span class="kbd">Home</span> for the first page. In a shared web channel, use Refresh reviews to see the current pass and full base and head. When the reviewer reports a block, the queue shows their reason. Use Next reviews to see older entries, and First reviews to return to the latest page.</p>
-<pre class="cmd" tabindex="0" aria-label="Review queue and evidence export">postquay tui reviews
+<p>From the bound folder, run <code>postquay review list</code> and inspect a pass with <code>postquay review show --id REVIEW_ID --pass NUMBER</code>. Pass the previous page cursor with <code>--after</code>. The signed-in Web App shows shared review evidence in the channel queue.</p>
+<pre class="cmd" tabindex="0" aria-label="Review queue and evidence export">postquay review list --json
+postquay review show --id REVIEW-ID --pass 2 --json
 postquay agent review list --json
 postquay review export --id REVIEW-ID --pass 2 &gt; review-pass-2.md</pre>
 <p>If a review write loses its reply, resend the same input file with its original operation ID. The receipt identifies the review and pass that already committed.</p>

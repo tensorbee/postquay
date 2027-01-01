@@ -347,6 +347,7 @@ pub struct PendingUncertain {
 /// and `last_sync` describe the last fetched page and are `null` until the
 /// first fetch after a restart.
 pub struct SyncRuntime {
+    pub outbound_content_policy: crate::content_guard::Policy,
     /// A test-only scheduler scale. Production leaves it at 1.0; an injected
     /// daemon test can shorten the 30 s/120 s intervals without an environment
     /// variable. It is process state, never persisted.
@@ -512,6 +513,7 @@ pub struct SyncRuntime {
 impl Default for SyncRuntime {
     fn default() -> Self {
         Self {
+            outbound_content_policy: Default::default(),
             poll_scale: 1.0,
             inflight: std::collections::HashSet::new(),
             heads: HashMap::new(),

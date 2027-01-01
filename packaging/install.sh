@@ -974,7 +974,7 @@ finish() {
   installed_bin=$INSTALL_ROOT/current/$PROGRAM
   info "Postquay $manifest_version installed."
   info "Run: $BIN_DIR/$PROGRAM --version"
-  info "Start the client: postquay service start; postquay tui"
+  info "Start the client in a project folder: postquay here"
   info "Separate consent: postquay service install-at-login; postquay serve --config PATH; postquay skills install --host HOST --project PATH"
   if [ -x "$installed_bin" ]; then
     info "postquay --version:"

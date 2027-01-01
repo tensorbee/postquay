@@ -1,17 +1,12 @@
-//! CLI routing. The offline sandbox preview is explicit; production commands
-//! fail closed with a versioned JSON envelope and never open sample data.
+//! CLI routing for local operators, server administrators and approved agents.
 
 use crate::client::{self, ClientError};
 use crate::domain::{self, Envelope, ErrorBody};
-use crate::model::App;
 use crate::release;
 use crate::self_update;
 use crate::service;
 use crate::session::{self, HandleError};
 use crate::supervisor;
-use crate::terminal;
-use crate::ui;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Read, Write};
@@ -20,8 +15,15 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uuid::Uuid;
 
+mod antigravity_acp;
+mod console;
+mod fleet;
+mod fleet_mobility;
 mod onboard;
+mod operator_coordination;
+mod operator_memory;
 mod server_admin;
+mod workspace_setup;
 
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
 const MAX_INVITATION: usize = 512;
@@ -42,6 +44,7 @@ enum ServiceCommand {
     Start,
     Run,
     Status,
+    Inspect,
     State,
     Stop,
     Pause,
@@ -306,22 +309,11 @@ enum WakeCommand {
     },
 }
 
-/// Terminal flags for `tui` and `demo` (F-058). Repeated flags are an
-/// `invalid_request`; an unknown flag is `unsupported_command`.
-#[derive(Clone, Copy, Default)]
-struct TerminalFlags {
-    no_color: bool,
-    plain: bool,
-    no_alt_screen: bool,
-}
-
 enum Route {
-    Demo(TerminalFlags),
-    Tui(TerminalFlags),
-    TaskTui {
-        preferences: bool,
+    OperatorMemory {
+        command: &'static str,
+        input: operator_memory::Input,
     },
-    ReviewTui,
     ReviewExport {
         id: String,
         pass: i64,
@@ -340,13 +332,16 @@ enum Route {
     AgentWait {
         timeout_seconds: u64,
         after_seq: Option<i64>,
+        heartbeat_seconds: Option<u64>,
     },
+    AgentFleet(Value),
     AgentThread {
         thread_id: String,
         cursor: Option<String>,
     },
     AgentReceipt(String),
     AgentMemoryMcp,
+    AntigravityAcp(String, Vec<String>),
     AgentMemoryWrite(&'static str),
     AgentReviewShow(String, Option<i64>),
     AgentReviewMutation(&'static str),
@@ -370,6 +365,7 @@ enum Route {
     AgentTransition(String, Option<String>),
     AgentTransitionPreview,
     AgentTransitionApply,
+    OperatorCoordination(operator_coordination::Command),
     CoordinationDutyCreate {
         profile: String,
         channel: String,
@@ -395,6 +391,7 @@ enum Route {
         reconcile_required: bool,
     },
     Service(ServiceCommand),
+    ServeInit(crate::server::init::InitOptions),
     Serve {
         config: Option<String>,
         check: bool,
@@ -436,6 +433,8 @@ enum Route {
     Connect(onboard::ConnectOptions),
     Here(onboard::HereOptions),
     Web(onboard::WebOptions),
+    Fleet(fleet::Options),
+    FleetMobility(fleet_mobility::Options),
     Run {
         program: String,
         args: Vec<String>,
@@ -485,6 +484,7 @@ enum Route {
         json: bool,
     },
     SelfRollback {
+        check: bool,
         yes: bool,
         json: bool,
     },
@@ -519,10 +519,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let inherited = session::inherited();
     let session = inherited.and_then(|session| session.capability.clone());
     match route(&args, inherited.is_some()) {
-        Route::Demo(flags) => demo(flags),
-        Route::Tui(flags) => tui(flags),
-        Route::TaskTui { preferences } => task_tui(preferences),
-        Route::ReviewTui => review_tui(),
+        Route::OperatorMemory { command, input } => operator_memory::run(command, input),
         Route::ReviewExport { id, pass } => review_export(&id, pass),
         Route::AgentReviewList(after) => {
             let Some(session) = session.as_deref() else {
@@ -550,12 +547,27 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentWait {
             timeout_seconds,
             after_seq,
-        } => agent_wait(session.as_deref(), timeout_seconds, after_seq),
+            heartbeat_seconds,
+        } => agent_wait(
+            session.as_deref(),
+            timeout_seconds,
+            after_seq,
+            heartbeat_seconds,
+        ),
+        Route::AgentFleet(operation) => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::fleet_agent(session, operation))
+        }
         Route::AgentThread { thread_id, cursor } => {
             agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
         }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentMemoryMcp => agent_memory_mcp(session.as_deref()),
+        Route::AntigravityAcp(program, args) => {
+            antigravity_acp::run(session.as_deref(), &program, &args)
+        }
         Route::AgentMemoryWrite(command) => {
             let Some(session) = session.as_deref() else {
                 return failure(no_session());
@@ -668,6 +680,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::AgentTransitionPreview => agent_transition_preview(session.as_deref()),
         Route::AgentTransitionApply => agent_transition_apply(session.as_deref()),
+        Route::OperatorCoordination(command) => operator_coordination::run(command),
         Route::CoordinationDutyCreate {
             profile,
             channel,
@@ -714,6 +727,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             reconcile_required,
         )),
         Route::Service(command) => service_command(command),
+        Route::ServeInit(options) => crate::server::serve_init(options),
         Route::Serve { config, check } => match config {
             Some(config) if check => crate::server::check_config(&config),
             config => crate::server::serve(config.as_deref()),
@@ -756,6 +770,8 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Connect(options) => onboard::connect(options),
         Route::Here(options) => onboard::here(options),
         Route::Web(options) => onboard::web(options),
+        Route::Fleet(options) => fleet::run(options),
+        Route::FleetMobility(options) => fleet_mobility::run(options),
         Route::Run { program, args } => onboard::run_agent(program, args),
         Route::Server(options) => server_admin::server(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
@@ -816,7 +832,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             yes,
             json,
         } => self_update_command(options, check, yes, json),
-        Route::SelfRollback { yes, json } => self_rollback_command(yes, json),
+        Route::SelfRollback { check, yes, json } => self_rollback_command(check, yes, json),
         Route::SelfUpdateStatus { json } => self_update_status_command(json),
         Route::Uninstall(options) => uninstall_command(options),
         Route::CommandHelp(command) => {
@@ -881,13 +897,12 @@ fn asked_for_help(args: &[String]) -> Option<String> {
     (!command_help(&command).is_empty()).then_some(command)
 }
 
-/// The logo above `--help`, for a person at a wide enough terminal
-/// only. Pipes, agents, `NO_COLOR` and dumb terminals get plain help.
+/// Show the logo only when an interactive terminal has room for it.
 fn banner() -> String {
     let plain = !io::stdout().is_terminal()
         || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
         || std::env::var("TERM").map_or(true, |term| term == "dumb")
-        || crossterm::terminal::size().map_or(true, |(columns, _)| columns < 72);
+        || console::width().is_none_or(|columns| columns < 72);
     if plain {
         String::new()
     } else {
@@ -907,9 +922,9 @@ fn route(args: &[String], has_session: bool) -> Route {
             if has_session
                 && matches!(
                     first.as_str(),
-                    "demo"
-                        | "tui"
-                        | "review"
+                    "review"
+                        | "task"
+                        | "preferences"
                         | "service"
                         | "serve"
                         | "channel"
@@ -930,6 +945,8 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "job"
                         | "history"
                         | "coordination"
+                        | "fleet"
+                        | "project"
                         | "skills"
                         | "wake"
                         | "legacy"
@@ -943,8 +960,11 @@ fn route(args: &[String], has_session: bool) -> Route {
         [_, ..] if asked_for_help(args).is_some() => {
             Route::CommandHelp(asked_for_help(args).unwrap_or_default())
         }
-        [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
-        [first, second] if first == "tui" && second == "reviews" => Route::ReviewTui,
+        [first, ..] if matches!(first.as_str(), "tui" | "demo") => Route::Failure(ErrorBody::new(
+            "unsupported_command",
+            false,
+            "Open remote channels with postquay web or inspect this device with postquay service inspect. Run postquay --help for task and review commands.",
+        )),
         [first, second, args @ ..] if first == "review" && second == "export" => {
             match parse_command_args(args, &["id", "pass"], &[]) {
                 Ok((positionals, mut values, _)) if positionals.is_empty() => {
@@ -960,13 +980,9 @@ fn route(args: &[String], has_session: bool) -> Route {
                 _ => Route::Failure(ErrorBody::unsupported()),
             }
         }
-        [first, second] if first == "tui" && second == "tasks" => {
-            Route::TaskTui { preferences: false }
+        [first, rest @ ..] if matches!(first.as_str(), "task" | "review" | "preferences") => {
+            operator_memory::route(first, rest)
         }
-        [first, second] if first == "tui" && second == "preferences" => {
-            Route::TaskTui { preferences: true }
-        }
-        [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
         // Names and owners are the operator's to change, not an agent's.
         [first, verb, ..]
             if has_session && first == "agent" && matches!(verb.as_str(), "rename" | "assign") =>
@@ -989,6 +1005,14 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
+        [first, rest @ ..]
+            if matches!(first.as_str(), "role" | "coordinator" | "lock" | "topic") =>
+        {
+            fleet_mobility::route(first, rest)
+        }
+        [first, rest @ ..] if first == "fleet" => fleet::route(rest, false),
+        [first, rest @ ..] if first == "policy" => fleet::policy_route(rest),
+        [first, rest @ ..] if first == "project" => fleet::route(rest, true),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
         [first] if first == "run" => Route::Failure(ErrorBody::missing_command()),
         [first, program, args @ ..] if first == "run" => Route::Run {
@@ -1009,29 +1033,6 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "self" => route_self(rest),
         [first, rest @ ..] if first == "uninstall" => route_uninstall(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
-    }
-}
-
-fn route_terminal(args: &[String], live: bool) -> Route {
-    let mut flags = TerminalFlags::default();
-    for arg in args {
-        match arg.as_str() {
-            "--no-color" if flags.no_color => return Route::Failure(ErrorBody::invalid_request()),
-            "--no-color" => flags.no_color = true,
-            "--plain" if flags.plain => return Route::Failure(ErrorBody::invalid_request()),
-            "--plain" => flags.plain = true,
-            "--no-alt-screen" if !live => return Route::Failure(ErrorBody::unsupported()),
-            "--no-alt-screen" if flags.no_alt_screen => {
-                return Route::Failure(ErrorBody::invalid_request());
-            }
-            "--no-alt-screen" => flags.no_alt_screen = true,
-            _ => return Route::Failure(ErrorBody::unsupported()),
-        }
-    }
-    if live {
-        Route::Tui(flags)
-    } else {
-        Route::Demo(flags)
     }
 }
 
@@ -1401,29 +1402,22 @@ fn route_self_update(args: &[String]) -> Route {
 }
 
 fn route_self_rollback(args: &[String]) -> Route {
-    let mut yes = false;
-    let mut json = false;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--yes" => {
-                if yes {
-                    return Route::Failure(ErrorBody::invalid_request());
-                }
-                yes = true;
-                index += 1;
-            }
-            "--json" => {
-                if json {
-                    return Route::Failure(ErrorBody::invalid_request());
-                }
-                json = true;
-                index += 1;
-            }
+    let (mut check, mut yes, mut json) = (false, false, false);
+    for arg in args {
+        let flag = match arg.as_str() {
+            "--check" => &mut check,
+            "--yes" => &mut yes,
+            "--json" => &mut json,
             _ => return Route::Failure(ErrorBody::unsupported()),
+        };
+        if std::mem::replace(flag, true) {
+            return Route::Failure(ErrorBody::invalid_request());
         }
     }
-    Route::SelfRollback { yes, json }
+    if check && yes {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    Route::SelfRollback { check, yes, json }
 }
 
 fn route_self_update_status(args: &[String]) -> Route {
@@ -1558,6 +1552,14 @@ fn route_override_preview(args: &[String]) -> Route {
 
 fn route_coordination(args: &[String]) -> Route {
     match args {
+        [command, rest @ ..]
+            if matches!(
+                command.as_str(),
+                "inspect" | "grant" | "transition-preview" | "transition" | "receipt"
+            ) =>
+        {
+            operator_coordination::route(command, rest)
+        }
         [command, rest @ ..] if command == "override-preview" => route_override_preview(rest),
         [duty, create, rest @ ..] if duty == "duty" && create == "create" => {
             let flags = ["profile", "channel", "name", "holder"];
@@ -1638,6 +1640,10 @@ fn route_service(args: &[String]) -> Route {
         [arg] if arg == "start" => Route::Service(ServiceCommand::Start),
         [arg] if arg == "run" => Route::Service(ServiceCommand::Run),
         [arg] if arg == "status" => Route::Service(ServiceCommand::Status),
+        [arg] if arg == "inspect" => Route::Service(ServiceCommand::Inspect),
+        [arg, format] if arg == "inspect" && format == "--json" => {
+            Route::Service(ServiceCommand::Inspect)
+        }
         [arg] if arg == "state" => Route::Service(ServiceCommand::State),
         [arg] if arg == "stop" => Route::Service(ServiceCommand::Stop),
         [arg] if arg == "pause" => Route::Service(ServiceCommand::Pause),
@@ -1649,7 +1655,46 @@ fn route_service(args: &[String]) -> Route {
     }
 }
 
+fn route_serve_init(args: &[String]) -> Route {
+    let (positionals, mut values, switches) = match parse_command_args(
+        args,
+        &[
+            "config",
+            "data-dir",
+            "listen",
+            "address",
+            "organisation",
+            "name",
+        ],
+        &["init", "allow-non-loopback"],
+    ) {
+        Ok(parsed) => parsed,
+        Err(error) => return Route::Failure(error),
+    };
+    if !positionals.is_empty() {
+        return Route::Failure(ErrorBody::unsupported());
+    }
+    let operator = match (values.remove("organisation"), values.remove("name")) {
+        (Some(organisation), Some(name)) => {
+            Some(crate::server::init::InitialOperator { organisation, name })
+        }
+        (None, None) => None,
+        _ => return Route::Failure(ErrorBody::invalid_request()),
+    };
+    Route::ServeInit(crate::server::init::InitOptions {
+        config: values.remove("config"),
+        data_dir: values.remove("data-dir"),
+        listen: values.remove("listen"),
+        address: values.remove("address"),
+        allow_non_loopback: switches.contains("allow-non-loopback"),
+        operator,
+    })
+}
+
 fn route_serve(args: &[String]) -> Route {
+    if args.iter().any(|arg| arg == "--init") {
+        return route_serve_init(args);
+    }
     if !flags_are_clear(args) {
         return Route::Failure(ErrorBody::unsupported());
     }
@@ -1716,6 +1761,7 @@ const FLAGS_WITH_VALUE: &[&str] = &[
     "--cursor",
     "--expires-in",
     "--host",
+    "--heartbeat",
     "--interval",
     "--launcher",
     "--launcher-arg",
@@ -3520,6 +3566,12 @@ fn route_device(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
+    if let [verb, program, mode, ..] = args
+        && verb == "antigravity-acp"
+        && mode == "acp"
+    {
+        return Route::AntigravityAcp(program.clone(), args[2..].to_vec());
+    }
     if exact(args, &["mcp"]) {
         return Route::AgentMemoryMcp;
     }
@@ -3743,10 +3795,12 @@ fn route_agent(args: &[String]) -> Route {
             },
             Err(error) => Route::Failure(error),
         },
+        "ack" | "job" | "topic" => fleet_mobility::route_agent(args),
         "wait" => match parse_wait_args(args) {
-            Ok((timeout_seconds, after_seq)) => Route::AgentWait {
+            Ok((timeout_seconds, after_seq, heartbeat_seconds)) => Route::AgentWait {
                 timeout_seconds,
                 after_seq,
+                heartbeat_seconds,
             },
             Err(error) => Route::Failure(error),
         },
@@ -3952,12 +4006,13 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<Stri
 /// Parse `wait` arguments: `--timeout SECS` (default 30, range 1..=300),
 /// `--after-seq N` (default: the caller's current addressed head) and `--json`
 /// (F-049).
-fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
+fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>, Option<u64>), ErrorBody> {
     if !flags_are_clear(args) {
         return Err(ErrorBody::invalid_payload());
     }
     let mut timeout_seconds = crate::contract::WAIT_DEFAULT_SECONDS;
     let mut after_seq: Option<i64> = None;
+    let mut heartbeat_seconds = None;
     let mut json = false;
     let mut index = 1;
     while index < args.len() {
@@ -3976,6 +4031,20 @@ fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
                     return Err(ErrorBody::invalid_payload());
                 }
                 timeout_seconds = parsed;
+                index += 1;
+            }
+            "--heartbeat" => {
+                let value = args.get(index + 1).ok_or_else(ErrorBody::invalid_payload)?;
+                let seconds = value
+                    .strip_suffix('s')
+                    .unwrap_or(value)
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| {
+                        (1..=crate::contract::MAX_FLEET_HEARTBEAT_SECONDS).contains(value)
+                    })
+                    .ok_or_else(ErrorBody::invalid_payload)?;
+                heartbeat_seconds = Some(seconds);
                 index += 1;
             }
             "--after-seq" => {
@@ -3998,7 +4067,7 @@ fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
     if !json {
         return Err(ErrorBody::json_required());
     }
-    Ok((timeout_seconds, after_seq))
+    Ok((timeout_seconds, after_seq, heartbeat_seconds))
 }
 
 /// Parse `send`/`reply` arguments: `--stdin`, `--json` and repeatable
@@ -4315,7 +4384,7 @@ fn printable(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for character in json.chars() {
         // Line ends are the layout of the JSON itself.
-        if character != '\n' && crate::tui::controls_the_screen(character) {
+        if character != '\n' && crate::terminal_text::controls_the_screen(character) {
             out.push_str(&format!("\\u{:04x}", u32::from(character)));
         } else {
             out.push(character);
@@ -4330,7 +4399,7 @@ fn print_json(value: &impl std::fmt::Display) {
 
 /// Text from somewhere else, for a terminal: without what would control it.
 fn shown(text: &str) -> String {
-    crate::tui::sanitize(text, 2_000)
+    crate::terminal_text::sanitize(text, 2_000)
 }
 
 /// One refusal in plain words, with its code for looking it up.
@@ -4369,6 +4438,7 @@ fn service_command(command: ServiceCommand) -> ExitCode {
             Err(error) => service_failure(error),
         },
         ServiceCommand::Status => service_result(service::status()),
+        ServiceCommand::Inspect => service_result(service::snapshot()),
         ServiceCommand::State => service_result(service::state()),
         ServiceCommand::Stop => service_result(service::stop()),
         ServiceCommand::Pause => service_result(service::pause()),
@@ -4656,7 +4726,7 @@ fn self_update_command(
                     if !report.notes.is_empty() {
                         println!(
                             "notes: {}",
-                            crate::tui::sanitize_lines(&report.notes, usize::MAX).0
+                            crate::terminal_text::sanitize_lines(&report.notes, usize::MAX).0
                         );
                     }
                 }
@@ -4761,11 +4831,21 @@ fn self_update_command(
     }
 }
 
-fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
+fn self_rollback_command(check: bool, yes: bool, json: bool) -> ExitCode {
     let preview = match self_update::rollback_preview() {
         Ok(preview) => preview,
         Err(error) => return failure(error),
     };
+    if check {
+        return print_service_value(
+            &Envelope::success(
+                domain::request_id(),
+                json!({"service": "operator"}),
+                preview.to_json(),
+            )
+            .to_json(),
+        );
+    }
     if preview.finished {
         // It was cut off before. Going on would bring the newer release back.
         if json {
@@ -4932,11 +5012,9 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
     if !may_ask() {
         return Err(ErrorBody::invitation_required());
     }
-    eprint!("Invitation (input is hidden): ");
-    if io::stderr().flush().is_err() {
-        return Err(ErrorBody::invitation_required());
-    }
-    let line = read_masked_line().map_err(|error| match error.kind() {
+    let result = console::read_line(MAX_INVITATION);
+    eprintln!();
+    let line = result.map_err(|error| match error.kind() {
         io::ErrorKind::InvalidInput => ErrorBody::input_too_large(),
         _ => ErrorBody::invitation_required(),
     })?;
@@ -4948,52 +5026,6 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
         return Err(ErrorBody::input_too_large());
     }
     Ok(trimmed.to_owned())
-}
-
-/// Read one line from a terminal without echo so an invitation secret never
-/// appears in the scrollback or logs.
-fn read_masked_line() -> io::Result<String> {
-    // The terminal goes back to normal however this ends.
-    struct RawMode;
-    impl Drop for RawMode {
-        fn drop(&mut self) {
-            let _ = crossterm::terminal::disable_raw_mode();
-        }
-    }
-    crossterm::terminal::enable_raw_mode()?;
-    let raw = RawMode;
-    let mut too_long = false;
-    let mut line = String::new();
-    let outcome = loop {
-        match event::read()? {
-            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                match key.code {
-                    KeyCode::Enter => break Ok(()),
-                    KeyCode::Esc => break Err(()),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        break Err(());
-                    }
-                    KeyCode::Backspace => {
-                        line.pop();
-                    }
-                    KeyCode::Char(character) if line.is_empty() && character.is_whitespace() => {}
-                    KeyCode::Char(character) if line.len() < MAX_INVITATION => {
-                        line.push(character);
-                    }
-                    KeyCode::Char(character) if !character.is_whitespace() => too_long = true,
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    };
-    drop(raw);
-    eprintln!();
-    match outcome {
-        Ok(()) if too_long => Err(io::Error::new(io::ErrorKind::InvalidInput, "too long")),
-        Ok(()) => Ok(line),
-        Err(()) => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
-    }
 }
 
 fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
@@ -5471,7 +5503,36 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Err(error) = crate::content_guard::Policy::default().message(&payload) {
+        return failure(error);
+    }
     let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if command == "send"
+        && (fields.contains_key("topic")
+            || fields
+                .get("to")
+                .and_then(Value::as_str)
+                .is_some_and(|recipient| recipient.starts_with('#')))
+    {
+        let Some(session) = session else {
+            return failure(no_session());
+        };
+        if !attachments.is_empty() {
+            return failure(ErrorBody::invalid_payload());
+        }
+        if let Some(to) = fields.remove("to") {
+            if fields.contains_key("topic")
+                || !to.as_str().is_some_and(|name| name.starts_with('#'))
+            {
+                return failure(ErrorBody::invalid_payload());
+            }
+            fields.insert("topic".into(), to);
+        }
+        return service_result(service::fleet_agent(
+            session,
+            json!({"kind": "topic_send", "post": fields}),
+        ));
+    }
     if let Err(error) = crate::contract::reject_payload_fields(command, &fields) {
         return failure(error);
     }
@@ -5527,11 +5588,27 @@ fn agent_inbox(
     service_result(service::inbox(session, open, limit, cursor))
 }
 
-fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64>) -> ExitCode {
+fn agent_wait(
+    session: Option<&str>,
+    timeout_seconds: u64,
+    after_seq: Option<i64>,
+    heartbeat_seconds: Option<u64>,
+) -> ExitCode {
     let Some(session) = session else {
         return failure(no_session());
     };
-    service_result(service::wait(session, timeout_seconds, after_seq))
+    match service::wait(session, timeout_seconds, after_seq, heartbeat_seconds) {
+        Ok(value) => {
+            let status = print_service_value(&value);
+            match value["data"]["reason"].as_str() {
+                Some("new_message") => ExitCode::from(10),
+                Some("approval_decided") => ExitCode::from(11),
+                Some("coordinator_offline") => ExitCode::from(12),
+                _ => status,
+            }
+        }
+        Err(error) => service_failure(error),
+    }
 }
 
 fn agent_thread(session: Option<&str>, thread_id: &str, cursor: Option<&str>) -> ExitCode {
@@ -6054,124 +6131,7 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
     }
 }
 
-fn terminal_render_options(flags: TerminalFlags) -> ui::RenderOptions {
-    if flags.plain {
-        return ui::RenderOptions::plain();
-    }
-    let color = if flags.no_color {
-        false
-    } else {
-        std::env::var_os("NO_COLOR").is_none()
-    };
-    ui::RenderOptions::colored(color)
-}
-
-/// Whether `TERM` names a terminal that can answer the cursor-position query
-/// an inline viewport needs. An unset, empty or `dumb` TERM cannot.
-fn terminal_inline_query() -> bool {
-    std::env::var_os("TERM").is_some_and(|value| {
-        let term = value.to_string_lossy();
-        !term.is_empty() && !term.eq_ignore_ascii_case("dumb")
-    })
-}
-
-/// The alternate screen is used only when `--no-alt-screen` was not given and
-/// `TERM` names a real terminal. An unset or `dumb` TERM, and a failed enter
-/// sequence, fall back to inline rendering.
-fn terminal_alternate(flags: TerminalFlags) -> bool {
-    !flags.no_alt_screen && terminal_inline_query()
-}
-
-fn demo(flags: TerminalFlags) -> ExitCode {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        eprintln!("Open the preview in an interactive terminal.");
-        return ExitCode::FAILURE;
-    }
-    let mut app = App::default();
-    let render = terminal_render_options(flags);
-    let alternate = terminal_alternate(flags);
-    let outcome = terminal::run(
-        alternate,
-        terminal_inline_query(),
-        |terminal| -> io::Result<terminal::RunOutcome> {
-            loop {
-                if let Some(signal) = terminal::take_signal() {
-                    return Ok(terminal::RunOutcome::Signal(signal));
-                }
-                terminal.draw(|frame| ui::draw(frame, &app, render))?;
-                match event::poll(Duration::from_millis(100)) {
-                    Ok(false) => continue,
-                    Ok(true) => {}
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-                let event = match event::read() {
-                    Ok(event) => event,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                };
-                if let Event::Key(key) = event {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    if key.modifiers.contains(KeyModifiers::CONTROL) {
-                        if key.code == KeyCode::Char('c') {
-                            return Ok(terminal::RunOutcome::Quit);
-                        }
-                        continue;
-                    }
-                    if !app.handle(key.code) {
-                        return Ok(terminal::RunOutcome::Quit);
-                    }
-                }
-            }
-        },
-    );
-    match outcome {
-        Ok(outcome) => ExitCode::from(outcome.exit_code()),
-        Err(terminal::Error::Required) => {
-            eprintln!("Open the preview in an interactive terminal.");
-            ExitCode::FAILURE
-        }
-        Err(terminal::Error::Io(error)) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn task_tui(preferences: bool) -> ExitCode {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return failure(ErrorBody::new(
-            "tui_required",
-            false,
-            "Open Tasks in an interactive terminal.",
-        ));
-    }
-    if preferences {
-        return match crate::task_tui::run(String::new(), String::new(), true) {
-            Ok(outcome) => ExitCode::from(outcome.exit_code()),
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    let (id, project) = match review_folder_binding() {
-        Ok(binding) => binding,
-        Err(exit) => return exit,
-    };
-    match crate::task_tui::run(id, project, false) {
-        Ok(outcome) => ExitCode::from(outcome.exit_code()),
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn review_folder_binding() -> Result<(String, String), ExitCode> {
+fn folder_operator_binding() -> Result<(String, String), ExitCode> {
     let folder = match std::env::current_dir().and_then(|path| path.canonicalize()) {
         Ok(folder) => folder,
         Err(_) => return Err(failure(ErrorBody::invalid_payload())),
@@ -6193,29 +6153,8 @@ fn review_folder_binding() -> Result<(String, String), ExitCode> {
     Ok((id.to_owned(), project.to_owned()))
 }
 
-fn review_tui() -> ExitCode {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return failure(ErrorBody::new(
-            "tui_required",
-            false,
-            "Open Reviews in an interactive terminal.",
-        ));
-    }
-    let (binding, channel) = match review_folder_binding() {
-        Ok(binding) => binding,
-        Err(exit) => return exit,
-    };
-    match crate::review_tui::run(binding, channel) {
-        Ok(outcome) => ExitCode::from(outcome.exit_code()),
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 fn review_export(id: &str, pass: i64) -> ExitCode {
-    let (binding, _) = match review_folder_binding() {
+    let (binding, _) = match folder_operator_binding() {
         Ok(binding) => binding,
         Err(exit) => return exit,
     };
@@ -6230,30 +6169,6 @@ fn review_export(id: &str, pass: i64) -> ExitCode {
         }
         Ok(reply) => print_service_value(&reply),
         Err(error) => service_failure(error),
-    }
-}
-
-fn tui(flags: TerminalFlags) -> ExitCode {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return failure(ErrorBody::new(
-            "tui_required",
-            false,
-            "The live terminal requires an interactive terminal.",
-        ));
-    }
-    let render = terminal_render_options(flags);
-    let alternate = terminal_alternate(flags);
-    match crate::tui::run(render, alternate, terminal_inline_query()) {
-        Ok(outcome) => ExitCode::from(outcome.exit_code()),
-        Err(terminal::Error::Required) => failure(ErrorBody::new(
-            "tui_required",
-            false,
-            "The live terminal cannot enter raw mode.",
-        )),
-        Err(terminal::Error::Io(error)) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -6295,10 +6210,32 @@ Run a server for your team:
                                 has no --organisation: the approval knows it.
 
 All commands:
+
+Project fleets:
+  postquay project create NAME --agent NAME [--profile NAME] [--json]
+  postquay policy set --stdin [--project NAME] [--profile NAME] [--json]
+  postquay project grant NAME ACCOUNT_ID [--profile NAME] [--json]
+  postquay fleet [--project NAME] [--profile NAME] [--json]
+  postquay role claim ROLE --project NAME [--force-handover] [--harness NAME]
+                         [--resume-command COMMAND] [--operation-id ID] [--json]
+  postquay role ack SEQ [--json]
+  postquay role check [--coordinator-revision N] [--json]
+  postquay coordinator configure ROLE --project NAME [--deputies ROLES]
+                                    [--heartbeat-seconds N] [--standby] [--grace-seconds N]
+  postquay coordinator grant ROLE --project NAME [--expected-revision N]
+  postquay coordinator claim [--expected-revision N]
+  postquay lock acquire KEY [--json]
+  postquay lock list [--project NAME] [--json]
+  postquay lock reclaim KEY --project NAME --force --reason REASON
+  postquay topic create TOPIC --project NAME [--json]
+
   postquay connect LINK [--profile NAME] [--yes] [--json]
   postquay connect --key-stdin --origin URL [--profile NAME] [--yes] [--json]
                                 Connect with an invite link, or with a script
                                 key read from standard input.
+  postquay here --project NAME --role NAME [--profile NAME] [--local]
+                [--harness auto|claude-code|codex|antigravity|opencode|pi|omp|grok] [--yes]
+                                Set up the workspace and its harness's local MCP.
   postquay here [--channel NAME] [--agent NAME] [--profile NAME] [--local]
                 [--yes]
                                 Join or create the channel, bind this folder and
@@ -6351,6 +6288,8 @@ All commands:
                                 release host: current and previous releases,
                                 pending phase, queued and held counts and the
                                 applied trust rotation sequence.
+  postquay self rollback --check [--json]
+                                Preview rollback and report any pending recovery.
   postquay self rollback [--yes] [--json]
                                 Preview and restore the previous verified release
                                 and compatible snapshot. It refuses
@@ -6365,33 +6304,46 @@ All commands:
                                 uninstall_conflict (6). --purge-data erases the
                                 state directory only after the exact DELETE
                                 phrase or --yes. Operator-only.
-  postquay demo [--no-color] [--plain]
-                                Open the offline sandbox preview. --plain
-                                selects ASCII glyphs with no colour.
-  postquay tui [--no-color] [--plain] [--no-alt-screen]
-                                Open the live local operator view and controls;
-                                C H T J V L open coordination, handover,
-                                transfer, join, departure and detach; Y opens
-                                the channel lifecycle screen (A archive,
-                                O reopen, P purge, R re-read); Z opens
-                                retention; W opens the content-free wake
-                                activity view (D disable, R re-read).
-                                ? opens the key and phrase help, Esc closes it.
-                                --plain selects ASCII glyphs with no colour;
-                                --no-alt-screen keeps the session inline for
-                                SSH; TERM=dumb also uses inline rendering.
-                                Ctrl-C restores the terminal and exits 0;
-                                SIGTERM exits 143 and SIGHUP exits 129.
-                                A window below 64x20 shows a resize hint and
-                                blocks every change.
-  postquay tui tasks             Create or resume a task in the bound folder.
-  postquay tui reviews           Open the review queue for the bound folder.
+  postquay task list [--after ID] [--json]
+  postquay task show --id ID [--json]
+  postquay task resume --id ID [--json]
+                                Read the task and inspect this checkout.
+  postquay task create --stdin [--json]
+                                Read title, goal and operation_id as JSON.
+  postquay task archive --stdin [--json]
+                                Read task_id, archive_revision and archived.
+  postquay task remove-preview --id ID [--json]
+  postquay task remove --stdin [--json]
+                                Read task_id, archive_revision and confirmation.
+  postquay task share-destinations [--json]
+  postquay task share-preview --stdin [--json]
+                                Read task_id, operation_id, destination_binding
+                                and the selected event_ids.
+  postquay task share-confirm --stdin [--json]
+                                Read choice, digest and confirm.
+  postquay task shared-status [--json]
+  postquay task shared-manage --stdin [--json]
+                                Read task_id and action archive, reopen,
+                                preview or retire. Retire requires the
+                                returned preview and confirm phrase.
+  postquay task shared-evict --stdin [--json]
+                                Read task_id for a preview. Add preview and
+                                confirm from that preview to evict.
+  postquay preferences list [--json]
+  postquay preferences save --stdin [--json]
+                                Read preference_id, name, value, pinned and
+                                expected_revision (0 for a new preference).
+  postquay preferences remove --stdin [--json]
+                                Read preference_id and revision.
+  postquay review list [--after ID] [--json]
+  postquay review show --id ID [--pass NUMBER] [--json]
   postquay review export --id ID --pass NUMBER
                                  Export the selected pass as Markdown.
-  postquay tui preferences       Inspect or edit personal preferences on this device.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
+  postquay service inspect [--json]
+                                Read the local channel and message snapshot.
   postquay service state        Show running, pause and manual-stop state.
   postquay service stop         Stop and record an explicit manual stop.
   postquay service pause        Pause local scheduling.
@@ -6416,6 +6368,11 @@ All commands:
                                 refuses an existing file or symlink. No
                                 credential, token, header, body, subject,
                                 attachment name or local path is ever printed.
+  postquay serve --init [--config PATH] [--data-dir PATH] [--listen IP:PORT]
+                         [--address ORIGIN] [--allow-non-loopback]
+                         [--organisation NAME --name OPERATOR]
+                                Create a server configuration on first start.
+                                Pass both names to issue the first join link.
   postquay serve --config PATH --check-config
                                 Validate the server configuration and data
                                 directory without binding, locking or migrating.
@@ -6900,6 +6857,14 @@ All commands:
                                 a successor is named only through a consenting
                                 approved proposal, and the coordinator role
                                 moves only when that proposal includes it.
+  postquay coordination inspect --profile NAME --channel NAME [--json]
+  postquay coordination grant AGENT_ID --profile NAME --channel NAME --yes [--json]
+                                Grant a vacant coordinator role as an admin.
+  postquay coordination transition-preview --profile NAME --channel NAME --stdin [--json]
+                                Preview a transfer or proposal response.
+  postquay coordination transition --profile NAME --channel NAME --stdin --yes [--json]
+                                Apply the selected preview or request/release a vacant role.
+  postquay coordination receipt OPERATION_ID --profile NAME --channel NAME [--json]
   postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
                                 Create one named duty as a channel or
                                 organisation admin.
@@ -6924,7 +6889,7 @@ All commands:
                                 `next_cursor` continues after the last returned
                                 item; `head_seq` is this agent's highest
                                 addressed event sequence.
-  postquay agent wait [--timeout SECS] [--after-seq N] --json
+  postquay agent wait [--heartbeat 30s] [--timeout SECS] [--after-seq N] --json
                                 Wait up to 1..=300 seconds (default 30) for the
                                 next item addressed to this agent after
                                 `--after-seq` (default: the current head). The
@@ -6934,6 +6899,12 @@ All commands:
                                 `inbox --open` again and go on from its
                                 `head_seq`. A stop, revoke or expiry returns its
                                 documented error.
+                                Fleet roles start from their durable cursor
+                                and return exits 10, 11, 12, 13, 4 or 0.
+  postquay agent ack SEQ [--topic] [--json]
+  postquay agent job start|progress|finish --label LABEL [--stage STAGE] [--percent N]
+  postquay agent topic subscribe TOPIC [--json]
+  postquay agent topic show MESSAGE_ID [--json]
   postquay agent thread ID [--cursor C] --json
                                 Read a thread of this channel, oldest first. A long
                                 one comes in pages: pass `next_cursor` as
@@ -7125,7 +7096,7 @@ symlinks and path escapes are refused, `plan` writes nothing, an edited or
 unmanaged target refuses `skill_conflict` (exit 6) unless `--force`, and
 uninstall removes only files whose digest still matches the manifest. All four
 are refused inside an approved agent session with `operator_forbidden`.
-Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
+`postquay serve --config PATH` runs
 the private self-hosted server. `postquay serve --config PATH --check-config`
 validates the configuration and data directory read-only: it never binds,
 locks, migrates or creates anything, and it prints one JSON report. It binds loopback only unless
@@ -7148,14 +7119,7 @@ profile and adds no async runtime. Message bodies and attachment bytes stay
 unencrypted (S4-R7).
 The
 server is tested on Linux and macOS; Windows is not supported yet.
-`postquay tui` reads bounded
-operator snapshots from the running local daemon and applies explicit keyboard
-actions: create a channel, bind a workspace, start or stop a channel, and pause
-or resume local scheduling. It never changes agent session identity. A stale,
-overflowing or uncertain view blocks mutations until a refresh reconciles it;
-detach and refresh stay responsive. The live terminal is rejected inside an
-approved agent session. It works on Linux and macOS; Windows is not supported
-yet.
+
 "
 }
 
@@ -7578,56 +7542,6 @@ mod tests {
         ] {
             let route = route(&args(&line.split(' ').collect::<Vec<_>>()), false);
             assert!(!matches!(route, Route::Failure(_)), "{line}");
-        }
-    }
-
-    #[test]
-    fn terminal_flags_are_parsed_and_conflicting_duplicates_are_refused() {
-        match route(&args(&["tui"]), false) {
-            Route::Tui(flags) => {
-                assert!(!flags.no_color && !flags.plain && !flags.no_alt_screen);
-            }
-            _ => panic!("expected the tui route"),
-        }
-        match route(&args(&["tui", "--plain", "--no-alt-screen"]), false) {
-            Route::Tui(flags) => {
-                assert!(flags.plain);
-                assert!(flags.no_alt_screen);
-            }
-            _ => panic!("expected the tui route"),
-        }
-        match route(&args(&["demo", "--plain", "--no-color"]), false) {
-            Route::Demo(flags) => {
-                assert!(flags.plain);
-                assert!(flags.no_color);
-            }
-            _ => panic!("expected the demo route"),
-        }
-        for values in [
-            &["tui", "--no-color", "--no-color"][..],
-            &["tui", "--plain", "--plain"][..],
-            &["tui", "--no-alt-screen", "--no-alt-screen"][..],
-            &["demo", "--no-color", "--no-color"][..],
-        ] {
-            match route(&args(values), false) {
-                Route::Failure(error) => {
-                    assert_eq!(error.code, "invalid_request", "{values:?}");
-                }
-                _ => panic!("expected invalid_request for {values:?}"),
-            }
-        }
-        for values in [
-            &["tui", "--bogus"][..],
-            &["tui", "--json"][..],
-            &["demo", "--no-alt-screen"][..],
-            &["demo", "extra"][..],
-        ] {
-            match route(&args(values), false) {
-                Route::Failure(error) => {
-                    assert_eq!(error.code, "unsupported_command", "{values:?}");
-                }
-                _ => panic!("expected unsupported_command for {values:?}"),
-            }
         }
     }
 
@@ -8603,6 +8517,9 @@ mod tests {
             "server -h",
             "channel leave --help",
             "self update --help",
+            "role claim --help",
+            "coordinator grant --help",
+            "lock reclaim --help",
         ] {
             let Route::CommandHelp(command) = ask(line) else {
                 panic!("{line} has no help");
@@ -8699,7 +8616,7 @@ mod tests {
         assert!(!generic.description.contains("Saving a profile"));
         assert!(generic.description.contains("--yes"));
         let dirty = "ok\rfake\u{202e}notes";
-        let clean = crate::tui::sanitize_lines(dirty, usize::MAX).0;
+        let clean = crate::terminal_text::sanitize_lines(dirty, usize::MAX).0;
         assert!(!clean.contains('\r'));
         assert!(!clean.contains('\u{202e}'));
     }

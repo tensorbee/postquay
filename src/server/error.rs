@@ -18,6 +18,8 @@ const MAX_NAMED_ITEMS: usize = 500;
 pub enum AuthError {
     InvalidRequest,
     InvalidPayload,
+    InvalidContentPolicy,
+    ContentPolicyRejected(crate::content_guard::Violation),
     InvalidToken,
     TokenExpired,
     RefreshReuse,
@@ -65,6 +67,11 @@ pub enum AuthError {
     InvalidName,
     /// A channel with that name already exists in the organisation.
     ChannelExists,
+    ProjectExists,
+    RoleHeld,
+    LeaseRevoked,
+    CoordinatorSuperseded,
+    FleetLockHeld,
     /// The agent name is already used in the channel, including retired names.
     AgentNameTaken,
     /// Another pending invitation already reserves that name.
@@ -253,6 +260,8 @@ impl AuthError {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::InvalidPayload => "invalid_payload",
+            Self::InvalidContentPolicy => "content_policy_invalid",
+            Self::ContentPolicyRejected(_) => "content_policy_rejected",
             Self::InvalidToken => "invalid_token",
             Self::TokenExpired => "token_expired",
             Self::RefreshReuse => "refresh_reuse",
@@ -268,6 +277,11 @@ impl AuthError {
             Self::LastAdmin | Self::LastChannelAdmin => "last_admin",
             Self::InvalidName => "invalid_name",
             Self::ChannelExists => "channel_exists",
+            Self::ProjectExists => "project_exists",
+            Self::RoleHeld => "role_held",
+            Self::LeaseRevoked => "lease_revoked",
+            Self::CoordinatorSuperseded => "coordinator_superseded",
+            Self::FleetLockHeld => "lock_held",
             Self::AgentNameTaken => "agent_name_taken",
             Self::InviteExists => "invite_exists",
             Self::ChannelNotOpen => "channel_not_open",
@@ -350,6 +364,8 @@ impl AuthError {
 
     pub fn status(&self) -> StatusCode {
         match self {
+            Self::ContentPolicyRejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::InvalidContentPolicy => StatusCode::BAD_REQUEST,
             Self::InvalidRequest
             | Self::InvalidPayload
             | Self::InvalidName
@@ -392,6 +408,11 @@ impl AuthError {
             | Self::NotOrgMember
             | Self::OrgLimit
             | Self::ChannelFull
+            | Self::ProjectExists
+            | Self::RoleHeld
+            | Self::LeaseRevoked
+            | Self::CoordinatorSuperseded
+            | Self::FleetLockHeld
             | Self::OperationConflict
             | Self::ReviewPassFull
             | Self::StaleGeneration
@@ -452,6 +473,10 @@ impl AuthError {
 
     pub fn description(&self) -> &'static str {
         match self {
+            Self::ContentPolicyRejected(_) => "This content was refused by the pre-send policy.",
+            Self::InvalidContentPolicy => {
+                "The content policy contains an invalid rule or exceeds its limits."
+            }
             Self::InvalidRequest => "The request is invalid.",
             Self::InvalidPayload => {
                 "The request payload is invalid or contains unsupported fields."
@@ -497,6 +522,11 @@ impl AuthError {
             Self::InvalidName => {
                 "Channel and agent names must be lowercase names up to 32 characters, starting with a letter."
             }
+            Self::ProjectExists => "A fleet project already uses that name.",
+            Self::LeaseRevoked => "The role lease is no longer valid on this device.",
+            Self::CoordinatorSuperseded => "The coordinator revision or lease has changed.",
+            Self::FleetLockHeld => "An existing project lock still excludes this key.",
+            Self::RoleHeld => "The role lease belongs to another device.",
             Self::ChannelExists => "A channel with that name already exists in this organisation.",
             Self::AgentNameTaken => "That agent name is already used in this channel.",
             Self::InviteExists => "Another pending invitation already reserves that agent name.",
@@ -668,6 +698,9 @@ impl IntoResponse for AuthError {
             }
         });
         match &self {
+            Self::ContentPolicyRejected(violation) => {
+                body["error"]["details"] = violation.details();
+            }
             Self::ApprovalRequired(request) => {
                 body["approval_id"] = json!(request.approval_id);
             }

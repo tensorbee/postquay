@@ -18,7 +18,6 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -424,7 +423,7 @@ fn send_payload(operation_id: &str, to: &str) -> Vec<u8> {
 
 fn write_large_file(path: &Path, size: u64) {
     let mut file = File::create(path).expect("create large file");
-    let block = vec![0x5au8; MIB];
+    let block = vec![0xa5u8; MIB];
     let mut written = 0u64;
     while written < size {
         let chunk = (size - written).min(block.len() as u64) as usize;
@@ -545,118 +544,6 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
 
 /// A live terminal probe: the real TUI under a pseudo-terminal. It measures the
 /// first rendered channel pane and is killed on drop.
-struct TuiProbe {
-    master: File,
-    output: Arc<Mutex<Vec<u8>>>,
-    child: Child,
-}
-
-impl TuiProbe {
-    fn spawn(home: &Path) -> Self {
-        let mut master_fd: libc::c_int = 0;
-        let mut slave_fd: libc::c_int = 0;
-        let ws = libc::winsize {
-            ws_row: 30,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let result = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &ws as *const libc::winsize as *mut libc::winsize,
-            )
-        };
-        assert_eq!(
-            result,
-            0,
-            "openpty failed: {}",
-            std::io::Error::last_os_error()
-        );
-        let master = unsafe { File::from_raw_fd(master_fd) };
-        let slave = unsafe { File::from_raw_fd(slave_fd) };
-        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
-        command
-            .args(["tui", "--plain"])
-            .env("POSTQUAY_HOME", home)
-            .env("TERM", "xterm-256color")
-            .stdin(Stdio::from(slave.try_clone().expect("pty stdin")))
-            .stdout(Stdio::from(slave.try_clone().expect("pty stdout")))
-            .stderr(Stdio::from(slave.try_clone().expect("pty stderr")));
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().expect("spawn tui");
-        drop(slave);
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let reader = Arc::clone(&output);
-        let mut reader_fd = master.try_clone().expect("pty reader");
-        thread::spawn(move || {
-            let mut buffer = [0u8; 8192];
-            loop {
-                match reader_fd.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => reader
-                        .lock()
-                        .expect("pty output")
-                        .extend_from_slice(&buffer[..count]),
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            master,
-            output,
-            child,
-        }
-    }
-
-    fn wait_for(&self, needle: &[u8], timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let text = self.output.lock().expect("pty output").clone();
-            if text.windows(needle.len()).any(|window| window == needle) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for TuiProbe {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        let _ = self.master.flush();
-    }
-}
-
-fn measure_tui_snapshot(home: &Path) -> u64 {
-    let started = Instant::now();
-    let probe = TuiProbe::spawn(home);
-    let rendered = probe.wait_for(b"CHANNELS", Duration::from_secs(15));
-    let elapsed = started.elapsed().as_millis() as u64;
-    assert!(rendered, "the live view did not render its channel pane");
-    elapsed
-}
-
 fn timed(home: &Path, args: &[&str]) -> (u64, Value) {
     let started = Instant::now();
     let output = run(home, args);
@@ -946,7 +833,7 @@ fn run_drill() {
         assert_eq!(
             value["data"]["state"].as_str(),
             Some("uploading"),
-            "{label}"
+            "{label}: {value}"
         );
     }
 
@@ -960,7 +847,7 @@ fn run_drill() {
     // Measure the three control paths while the second large transfer runs.
     let mut service_status = 0u64;
     let mut channel_list = 0u64;
-    let mut tui_snapshot = 0u64;
+    let mut service_inspect = 0u64;
     let mut samples = 0;
     let beta_id = beta_ids[0].clone();
     let started = Instant::now();
@@ -978,14 +865,19 @@ fn run_drill() {
             running >= ALPHA_CHANNELS + BETA_CHANNELS - 1,
             "healthy channels stopped serving under transfer load: {running}"
         );
-        let tui_ms = measure_tui_snapshot(home.path());
+        let (inspect_ms, snapshot) = timed(home.path(), &["service", "inspect", "--json"]);
+        assert!(
+            snapshot["data"]["channels"]
+                .as_array()
+                .is_some_and(|channels| !channels.is_empty())
+        );
         // Only what was measured while the transfer still ran counts.
         if server_message_count(&database, &beta_id) > 0 {
             break;
         }
         service_status = service_status.max(service_ms);
         channel_list = channel_list.max(list_ms);
-        tui_snapshot = tui_snapshot.max(tui_ms);
+        service_inspect = service_inspect.max(inspect_ms);
         samples += 1;
         if samples >= 5 || started.elapsed() >= Duration::from_secs(60) {
             break;
@@ -996,7 +888,7 @@ fn run_drill() {
         "the transfer ended before anything was measured beside it"
     );
     let within_target =
-        service_status <= TARGET_MS && channel_list <= TARGET_MS && tui_snapshot <= TARGET_MS;
+        service_status <= TARGET_MS && channel_list <= TARGET_MS && service_inspect <= TARGET_MS;
 
     // A healthy channel keeps moving while the transfer load settles: a small
     // message on beta-02 publishes.
@@ -1287,7 +1179,7 @@ fn run_drill() {
         "control_latency_ms": {
             "service_status": service_status,
             "channel_list": channel_list,
-            "tui_snapshot": tui_snapshot,
+            "service_inspect": service_inspect,
         },
         "target_ms": TARGET_MS,
         "within_target": within_target,
@@ -1348,7 +1240,7 @@ fn run_drill() {
             .is_some()
     );
     assert!(
-        stored["control_latency_ms"]["tui_snapshot"]
+        stored["control_latency_ms"]["service_inspect"]
             .as_u64()
             .is_some()
     );

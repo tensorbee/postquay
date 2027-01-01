@@ -49,11 +49,28 @@ Each Role carries a durable server-side **Role Lease**:
 
 ## Pre-send security, secret, PHI and style guardrails
 
-`F-089` introduces a deterministic **Pre-Send Content Guard** shared between the client/daemon (running before queueing or sending) and the server (defense in depth before commit):
-- Scans message subjects, bodies, handoff notes, decision clauses and text attachments.
-- Ships with high-precision built-in detectors for AWS access keys, AWS account IDs / ARNs (when enabled), PEM private keys, generic bearer/API tokens, configurable RFC1918/internal IP literals and common clinical/PHI patterns.
-- Supports org-level baseline rules synced to clients plus stricter project/workspace regex or style rules (local or project rules can only tighten, never weaken, org-level security blocks).
-- Fails closed with `content_policy_rejected` naming the violated rule ID and line/attachment reference, without ever storing, echoing or logging the matched secret substring.
+The CLI and daemon check send, reply, resolution and topic text. The daemon obtains the applicable tenant policy from the server before staging a remote send. The server checks current policy on publication, reviews and text uploads. Future handoff and decision endpoints use the same validator.
+
+Built-in rules cover recognised AWS key and ARN formats, twelve-digit account IDs, PEM private-key headers, recognised bearer and API token formats, private and link-local IP literals, and labelled medical record identifiers, patient names and dates of birth. These are deterministic format checks.
+
+An organisation administrator sets the organisation policy through `postquay policy set --stdin`. A project owner adds project rules with `--project NAME`. The command takes a JSON object with a `rules` array. A rule has an `id`, a regular expression in `pattern`, and an optional `field` such as `body` or `attachment`. An empty array clears that scope. The authenticated server stores tenant rules with SQLite. For example:
+
+```json
+{"rules":[{"id":"release-language","field":"body","pattern":"(?i)ship[ ]it[ ]now"}]}
+```
+
+A workspace adds rules with `.postquay/policy.toml`. Each scope accepts up to 16 rules. Built-in, organisation, project and workspace rules all apply to remote sends from that workspace. The daemon also applies built-in and workspace rules to local sends.
+
+```toml
+[[rules]]
+id = "workspace-language"
+field = "subject"
+pattern = "(?i)draft[ ]only"
+```
+
+Recognised text extensions and printable UTF-8 payloads are checked before spool or stage writes. Text attachments must be valid UTF-8 and fit in one upload chunk of up to 1 MiB. A split text upload is refused. The binary upload path supports resumable chunks.
+
+A refusal returns `content_policy_rejected` with a rule ID, field, line number and an attachment index where applicable. This metadata is safe to share. A connected remote send fetches current tenant rules. For a send with queue consent, an offline daemon can use the last policy verified within 24 hours under the same sign-in. Without a verified policy the send waits for the server before it can enter the outbox. The daemon checks current rules again before publishing queued text. Remote sends require a server that exposes the content policy endpoint.
 
 ## Context-clear continuity: decisions, runbook checklist, briefings and full MCP
 

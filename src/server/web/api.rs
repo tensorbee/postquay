@@ -69,9 +69,50 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/channels", get(routes::channels::list_channels))
         .route("/web/api/channels/{channel_id}", get(channel))
         .route("/web/api/channels/{channel_id}/messages", get(messages))
+        .route("/web/api/channels/{channel_id}/tasks", get(channel_tasks))
+        .route(
+            "/web/api/channels/{channel_id}/lifecycle",
+            get(routes::lifecycle::status),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/lifecycle/preview",
+            post(routes::lifecycle::preview),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/lifecycle/archive",
+            post(routes::lifecycle::archive),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/lifecycle/restore",
+            post(routes::lifecycle::restore),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/lifecycle/purge",
+            post(routes::lifecycle::purge),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/lifecycle/purge-approve",
+            post(routes::lifecycle::purge_approve),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/retention",
+            get(routes::retention::status),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/retention/preview",
+            post(routes::retention::preview),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/retention/trim",
+            post(routes::retention::trim),
+        )
         .route(
             "/web/api/channels/{channel_id}/reviews",
             get(channel_reviews),
+        )
+        .route(
+            "/web/api/channels/{channel_id}/reviews/{review_id}",
+            get(channel_review),
         )
         .route(
             "/web/api/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}",
@@ -1336,6 +1377,21 @@ struct WebReviewPageQuery {
     after: Option<String>,
 }
 
+async fn channel_tasks(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<crate::server::shared_tasks::WebQuery>,
+) -> Reply {
+    let now = state.clock().now();
+    let page = runtime(&state)?
+        .read(move |connection| {
+            crate::server::shared_tasks::web_page(connection, &context, &channel_id, query, now)
+        })
+        .await?;
+    Ok(json_reply(page))
+}
+
 async fn channel_reviews(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -1354,6 +1410,31 @@ async fn channel_reviews(
         })
         .await?;
     Ok(json_reply(page))
+}
+
+#[derive(Deserialize)]
+struct WebReviewQuery {
+    pass: Option<i64>,
+}
+
+async fn channel_review(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((channel_id, review_id)): Path<(String, String)>,
+    Query(query): Query<WebReviewQuery>,
+) -> Reply {
+    let view = runtime(&state)?
+        .read(move |connection| {
+            crate::server::reviews::web_show(
+                connection,
+                &context,
+                &channel_id,
+                &review_id,
+                query.pass,
+            )
+        })
+        .await?;
+    Ok(json_reply(view))
 }
 
 /// One page of messages, oldest first. Unlike the agents' feed, reading it

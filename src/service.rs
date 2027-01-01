@@ -756,6 +756,7 @@ fn daemon_loop(
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
     let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
+    let mut pending_content: Vec<PendingContent> = Vec::new();
     let mut pending_review_observations: Vec<PendingReviewObservation> = Vec::new();
     let mut pending_local_history: Option<PendingLocalHistory> = None;
     let mut pending_local_trim: Option<PendingLocalTrim> = None;
@@ -1225,7 +1226,7 @@ fn daemon_loop(
         // serving. A stop, revoke or expiry answers its documented error.
         let mut wait_index = 0;
         while wait_index < pending_waits.len() {
-            match pending_waits[wait_index].poll(journal, profiles, sessions) {
+            match pending_waits[wait_index].poll(journal, profiles, sessions, workers) {
                 WaitPoll::Done(envelope) => {
                     let entry = pending_waits.remove(wait_index);
                     if let Some(connection) = entry.connection {
@@ -1551,6 +1552,7 @@ fn daemon_loop(
             && pending_uploads.iter().all(PendingUpload::resting)
             && pending_hydrations.is_empty()
             && pending_checksums.is_empty()
+            && pending_content.is_empty()
             && pending_review_observations.is_empty()
             && pending_local_history.is_none()
             && pending_local_trim.is_none()
@@ -1576,35 +1578,181 @@ fn daemon_loop(
                 answer(connection, limit_response(envelope));
             }
         }
+        let mut verified_content = None;
+        let mut content_ready = None;
+        pending_content.retain_mut(|entry| {
+            if entry
+                .call
+                .as_ref()
+                .is_some_and(|call| call.connection.is_gone())
+            {
+                return false;
+            }
+            if content_ready.is_some() {
+                return true;
+            }
+            let result = match entry.reply.try_recv() {
+                Ok(report) if !workers.has_newer(&entry.profile_id, entry.reply.sign_in()) => {
+                    match report.outcome {
+                        WorkerOutcome::ContentPolicy(value) => {
+                            verify_content_snapshot(journal.connection(), entry, value)
+                        }
+                        WorkerOutcome::Failed(WorkerFailure::Unavailable) => {
+                            offline_content(journal.connection(), entry)
+                        }
+                        WorkerOutcome::Failed(error) => {
+                            Err(remote_failure_body(&error, RemoteFailureClass::Command))
+                        }
+                        _ => Err(crate::content_guard::unavailable_policy()),
+                    }
+                }
+                Err(TryRecvError::Empty) if Instant::now() < entry.deadline => return true,
+                _ => Err(crate::content_guard::unavailable_policy()),
+            };
+            if let Some(call) = entry.call.take() {
+                match result {
+                    Ok(policy) => {
+                        verified_content = Some((entry.channel_id.clone(), policy));
+                        content_ready = Some(call);
+                    }
+                    Err(error) => answer(call.connection, failure(entry.request_id.clone(), error)),
+                }
+            }
+            false
+        });
         let mut ready = None;
-        for index in 0..pending_checksums.len() {
+        for index in 0..if content_ready.is_some() {
+            0
+        } else {
+            pending_checksums.len()
+        } {
             if pending_checksums[index].poll(files) {
                 ready = Some(pending_checksums.remove(index));
                 break;
             }
         }
+        sync_runtime.checksums.clear();
+        sync_runtime.checksum_deadline = None;
         let next = match ready {
             Some(PendingChecksums {
                 value,
                 connection: Some(connection),
                 done,
                 deadline,
+                checked_content,
                 ..
             }) if !connection.is_gone() => {
                 sync_runtime.checksums = done;
                 sync_runtime.checksum_deadline = Some(deadline);
+                verified_content = checked_content;
                 Ok(Call {
                     connection,
                     request: Ok(value),
                 })
             }
-            _ => connection_rx.recv_timeout(wait),
+            _ => content_ready.map_or_else(|| connection_rx.recv_timeout(wait), Ok),
         };
         match next {
             Ok(Call {
                 connection,
                 request,
             }) => {
+                let mut content_policy = crate::content_guard::Policy::default();
+                if let Ok(value) = &request {
+                    match outbound_content(value, journal, sessions) {
+                        Err(error) => {
+                            answer(connection, failure(content_request_id(value), error));
+                            continue;
+                        }
+                        Ok(Some((context, mut policy))) => {
+                            if let (Some(profile_id), Some(channel_id)) = (
+                                context.profile_id.as_ref(),
+                                context.remote_channel_id.as_ref(),
+                            ) {
+                                if let Some((verified_channel, verified)) = verified_content.take()
+                                    && &verified_channel == channel_id
+                                {
+                                    policy.extend(verified);
+                                } else {
+                                    let request_id = content_request_id(value);
+                                    let queue = matches!(
+                                        value["command"].as_str(),
+                                        Some("send" | "reply" | "resolve")
+                                    );
+                                    let consent = if queue {
+                                        match may_wait(journal, &context, &payload(value)) {
+                                            Ok(consent) => consent,
+                                            Err(error) => {
+                                                answer(connection, failure(request_id, error));
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if queue
+                                        && !profile_sendable(
+                                            journal.connection(),
+                                            profiles,
+                                            sync_runtime,
+                                            profile_id,
+                                        )
+                                    {
+                                        let result = if consent {
+                                            cached_content_policy(
+                                                journal.connection(),
+                                                profile_id,
+                                                channel_id,
+                                            )
+                                        } else {
+                                            Err(send_unavailable_without_consent())
+                                        };
+                                        match result {
+                                            Ok(cached) => policy.extend(cached),
+                                            Err(error) => {
+                                                answer(connection, failure(request_id, error));
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        let reply = if pending_content.len() < MAX_PENDING_REMOTE {
+                                            submit_content_policy(
+                                                journal, profiles, workers, profile_id, channel_id,
+                                            )
+                                        } else {
+                                            Err(service_busy())
+                                        };
+                                        match reply {
+                                            Ok(reply) => pending_content.push(PendingContent {
+                                                call: Some(Call {
+                                                    connection,
+                                                    request,
+                                                }),
+                                                reply,
+                                                profile_id: profile_id.clone(),
+                                                channel_id: channel_id.clone(),
+                                                request_id,
+                                                consent,
+                                                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                                            }),
+                                            Err(error) => {
+                                                answer(connection, failure(request_id, error))
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Err(error) = policy.message(content_payload(value)) {
+                                answer(connection, failure(content_request_id(value), error));
+                                continue;
+                            }
+                            content_policy = policy;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                sync_runtime.outbound_content_policy = content_policy;
                 let result = handle_request(
                     request,
                     journal,
@@ -1622,8 +1770,7 @@ fn daemon_loop(
                     Some(legacy),
                     &active_imports,
                 );
-                sync_runtime.checksums.clear();
-                sync_runtime.checksum_deadline = None;
+                let checked_policy = std::mem::take(&mut sync_runtime.outbound_content_policy);
                 match result {
                     DispatchResult::DeferredLocalHistory(plan) => {
                         let request_id = plan.request_id().to_owned();
@@ -1683,6 +1830,13 @@ fn daemon_loop(
                             let envelope = failure(checksums.request_id.clone(), service_busy());
                             answer(connection, limit_response(envelope));
                         } else {
+                            if let Ok(Some((context, _))) =
+                                outbound_content(&checksums.value, journal, sessions)
+                            {
+                                checksums.checked_content = context
+                                    .remote_channel_id
+                                    .map(|channel| (channel, checked_policy));
+                            }
                             checksums.connection = Some(connection);
                             pending_checksums.push(*checksums);
                         }
@@ -2042,6 +2196,138 @@ fn give_up(journal: &mut Journal, sync_runtime: &mut SyncRuntime, deferred: &Def
         }
         kind => settle_unanswered(journal, sync_runtime, kind, &deferred.replies),
     }
+}
+
+struct PendingContent {
+    call: Option<Call>,
+    reply: WorkerReply,
+    profile_id: String,
+    channel_id: String,
+    request_id: String,
+    consent: bool,
+    deadline: Instant,
+}
+
+fn submit_content_policy(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    profile: &str,
+    channel: &str,
+) -> Result<WorkerReply, ErrorBody> {
+    worker_profile(journal, profiles, workers, profile)?;
+    workers
+        .submit(
+            profile,
+            WorkerRequest::ContentPolicy(json!({
+                "action": "get", "channel_id": channel,
+            })),
+        )
+        .ok_or_else(crate::content_guard::unavailable_policy)
+}
+
+fn verify_content_snapshot(
+    db: &rusqlite::Connection,
+    pending: &PendingContent,
+    value: Value,
+) -> Result<crate::content_guard::Policy, ErrorBody> {
+    let rules: crate::content_guard::ScopedRules =
+        serde_json::from_value(value).map_err(|_| crate::content_guard::invalid_policy())?;
+    let policy = rules.compile()?;
+    let json = serde_json::to_string(&rules).map_err(|_| crate::content_guard::invalid_policy())?;
+    db.execute(
+        "INSERT INTO channel_content_policy_snapshots
+            (profile_id, remote_channel_id, sign_in, rules_json, verified_at)
+         SELECT profile_id, ?2, credential_ref, ?3, ?4
+           FROM profiles WHERE profile_id = ?1 AND desired_state = 'signed_in'
+             AND credential_ref IS NOT NULL AND observed_state NOT IN ('logged_out', 'reauth_required')
+         ON CONFLICT(profile_id, remote_channel_id) DO UPDATE SET
+            sign_in = excluded.sign_in, rules_json = excluded.rules_json, verified_at = excluded.verified_at",
+        rusqlite::params![pending.profile_id, pending.channel_id, json, now_text()],
+    ).map_err(|_| bindings::journal_error())?;
+    Ok(policy)
+}
+
+fn cached_content_policy(
+    db: &rusqlite::Connection,
+    profile: &str,
+    channel: &str,
+) -> Result<crate::content_guard::Policy, ErrorBody> {
+    let rules: String = db.query_row(
+        "SELECT s.rules_json FROM channel_content_policy_snapshots s JOIN profiles p USING(profile_id)
+         WHERE s.profile_id = ?1 AND s.remote_channel_id = ?2
+           AND p.credential_ref = s.sign_in AND p.desired_state = 'signed_in'
+           AND p.observed_state NOT IN ('logged_out', 'reauth_required', 'locked')
+           AND julianday(s.verified_at) >= julianday('now', '-1 day')",
+        [profile, channel], |row| row.get(0),
+    ).optional().map_err(|_| bindings::journal_error())?
+        .ok_or_else(crate::content_guard::unavailable_policy)?;
+    serde_json::from_str::<crate::content_guard::ScopedRules>(&rules)
+        .map_err(|_| crate::content_guard::invalid_policy())?
+        .compile()
+}
+
+fn offline_content(
+    connection: &rusqlite::Connection,
+    entry: &PendingContent,
+) -> Result<crate::content_guard::Policy, ErrorBody> {
+    if entry.consent {
+        return cached_content_policy(connection, &entry.profile_id, &entry.channel_id);
+    }
+    let is_send = entry
+        .call
+        .as_ref()
+        .and_then(|call| call.request.as_ref().ok())
+        .and_then(|value| value["command"].as_str())
+        .is_some_and(|command| matches!(command, "send" | "reply" | "resolve"));
+    Err(if is_send {
+        send_unavailable_without_consent()
+    } else {
+        ErrorBody::remote_unavailable()
+    })
+}
+
+fn content_payload(value: &Value) -> &Value {
+    match value["command"].as_str() {
+        Some("fleet_agent") => &value["operation"]["post"],
+        Some("review_mutate") => &value["input"]["action"],
+        _ => value,
+    }
+}
+
+fn content_request_id(value: &Value) -> String {
+    value["request_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(|id| id.to_string())
+        .unwrap_or_else(domain::request_id)
+}
+
+fn outbound_content(
+    value: &Value,
+    journal: &Journal,
+    sessions: &mut Sessions,
+) -> Result<Option<(bindings::Context, crate::content_guard::Policy)>, ErrorBody> {
+    if value["version"].as_u64() != Some(PROTOCOL_VERSION)
+        || value["request_id"]
+            .as_str()
+            .is_none_or(|id| Uuid::parse_str(id).is_err())
+    {
+        return Ok(None);
+    }
+    let command = match value["command"].as_str() {
+        Some(command @ ("send" | "reply" | "resolve")) => command,
+        Some("fleet_agent") if value["operation"]["kind"] == "topic_send" => "send",
+        Some("review_mutate") => "review_write",
+        _ => return Ok(None),
+    };
+    let Some(token) = value["session"].as_str() else {
+        return Ok(None);
+    };
+    let (context, grant) = authorize_session(sessions, token, journal, command)?;
+    let policy = crate::content_guard::workspace(Path::new(&grant.root))?;
+    policy.message(content_payload(value))?;
+    Ok(Some((context, policy)))
 }
 
 /// One local command: what it asks, and where its answer goes.
@@ -3195,6 +3481,18 @@ pub fn web_link(profile: &str) -> Result<Value, ServiceError> {
     request_with("web_link", json!({"profile": profile}), false)
 }
 
+pub fn fleet(profile: &str, input: Value) -> Result<Value, ServiceError> {
+    request_with("fleet", json!({"profile": profile, "input": input}), false)
+}
+
+pub fn fleet_agent(session: &str, operation: Value) -> Result<Value, ServiceError> {
+    request_with(
+        "fleet_agent",
+        json!({"session": session, "operation": operation}),
+        false,
+    )
+}
+
 /// Bind a folder to one channel only: any other channel it had is let go.
 /// Without a profile this means the channel that exists only here, even when a
 /// server has one with the same name.
@@ -3344,10 +3642,14 @@ pub fn wait(
     session: &str,
     timeout_seconds: u64,
     after_seq: Option<i64>,
+    heartbeat_seconds: Option<u64>,
 ) -> Result<Value, ServiceError> {
     let mut fields = json!({"session": session, "timeout_seconds": timeout_seconds});
     if let Some(after_seq) = after_seq {
         fields["after_seq"] = json!(after_seq);
+    }
+    if let Some(heartbeat) = heartbeat_seconds {
+        fields["heartbeat_seconds"] = json!(heartbeat);
     }
     let path = state_dir()?;
     let budget = Duration::from_secs(timeout_seconds + crate::contract::WAIT_BUDGET_SLACK_SECONDS);
@@ -3838,6 +4140,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "profile_logout"
         | "roster_remote"
         | "web_link"
+        | "fleet"
+        | "fleet_agent"
         | "agent_rename"
         | "agent_assign"
         | "device_set_label"
@@ -4165,6 +4469,13 @@ enum DeferredKind {
         row: ProfileRow,
     },
     WebLink,
+    Fleet {
+        row: ProfileRow,
+        project: String,
+        view: bool,
+        attach: bool,
+        mobility: bool,
+    },
     ShareTask {
         operation_id: String,
         task_id: String,
@@ -4537,6 +4848,7 @@ struct PendingAttach {
     command: AttachCommand,
     fields: Map<String, Value>,
     names: Vec<String>,
+    content_policy: crate::content_guard::Policy,
     candidates: Vec<spool::Candidate>,
     spool_ids: Vec<String>,
     phase: AttachPhase,
@@ -4647,12 +4959,18 @@ impl PendingAttach {
                 let copy_results: Vec<Option<Result<CopyResult, FileFailure>>> =
                     (0..sources.len()).map(|_| None).collect();
                 let mut submit_failed = false;
-                for (spool_id, source) in self.spool_ids.iter().zip(sources.iter()) {
-                    match files.copy(
-                        &source.canonical,
+                for (index, (spool_id, source)) in
+                    self.spool_ids.iter().zip(sources.iter()).enumerate()
+                {
+                    match files.copy_for_attachment(
                         &spool_dir.temp_path(spool_id),
                         &spool_dir.file_path(spool_id),
                         source,
+                        crate::file_io::AttachmentGuard {
+                            policy: self.content_policy.clone(),
+                            name: self.names[index].clone(),
+                            index: index as u32 + 1,
+                        },
                     ) {
                         Ok(receiver) => copy_receivers.push(Some(receiver)),
                         Err(_) => {
@@ -4724,6 +5042,7 @@ impl PendingAttach {
                         FileFailure::Changed => attachments::attachment_changed(),
                         FileFailure::Unsupported => attachments::invalid_name(),
                         FileFailure::Io => attachments::local_write_failed(),
+                        FileFailure::Content(violation) => violation.error(),
                     };
                     self.fail(journal, files, spool_dir, error);
                     return true;
@@ -5262,6 +5581,12 @@ struct PendingWait {
     started: Instant,
     deadline: Instant,
     next_check: Instant,
+    fleet_reply: Option<WorkerReply>,
+    fleet_heartbeat: Duration,
+    next_heartbeat: Instant,
+    fleet_last_contact: Option<Instant>,
+    fleet_backoff: Duration,
+    fleet_disconnected: bool,
 }
 
 enum WaitPoll {
@@ -5275,6 +5600,7 @@ impl PendingWait {
         journal: &Journal,
         profiles: &ProfileRuntime,
         sessions: &mut Sessions,
+        workers: &mut WorkerRegistry,
     ) -> WaitPoll {
         // The accept loop can wake every `WORKER_POLL`; a wait checks the journal
         // only on its own 250 ms cadence so a long wait does not scan the
@@ -5297,6 +5623,9 @@ impl PendingWait {
                 Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
             };
         self.context = context;
+        if let Some(fleet) = self.grant.fleet.clone() {
+            return self.poll_fleet(journal, profiles, sessions, workers, &fleet, now);
+        }
         let head = match messages::addressed_head(
             journal.connection(),
             &self.context.channel_id,
@@ -5353,6 +5682,128 @@ impl PendingWait {
                     "item": Value::Null,
                 }),
             ));
+        }
+        WaitPoll::Pending
+    }
+    fn poll_fleet(
+        &mut self,
+        journal: &Journal,
+        profiles: &ProfileRuntime,
+        sessions: &mut Sessions,
+        workers: &mut WorkerRegistry,
+        fleet: &crate::fleet_binding::FleetBinding,
+        now: Instant,
+    ) -> WaitPoll {
+        let Some(profile_id) = self.context.profile_id.as_deref() else {
+            return WaitPoll::Done(failure(
+                self.request_id.clone(),
+                ErrorBody::profile_offline(),
+            ));
+        };
+        if let Some(reply) = &self.fleet_reply {
+            let outcome = match reply.try_recv() {
+                Ok(report) if !workers.has_newer(profile_id, reply.sign_in()) => {
+                    Some(report.outcome)
+                }
+                Ok(_) => {
+                    return WaitPoll::Done(failure(
+                        self.request_id.clone(),
+                        ErrorBody::reauth_required(),
+                    ));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(WorkerOutcome::Failed(WorkerFailure::Unavailable))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(outcome) = outcome {
+                self.fleet_reply = None;
+                match outcome {
+                    WorkerOutcome::Fleet(mut data) => {
+                        self.fleet_last_contact = Some(now);
+                        self.fleet_disconnected = false;
+                        self.fleet_backoff = WAIT_POLL_INTERVAL;
+                        if let Some(ttl) = data["coordinator"]["heartbeat_seconds"].as_u64() {
+                            self.next_heartbeat = self
+                                .next_heartbeat
+                                .min(now + Duration::from_secs((ttl / 2).max(1)));
+                        }
+                        if matches!(
+                            data["reason"].as_str(),
+                            Some("new_message" | "approval_decided" | "coordinator_offline")
+                        ) {
+                            data["waited_seconds"] = json!(self.started.elapsed().as_secs());
+                            return WaitPoll::Done(Envelope::success(
+                                self.request_id.clone(),
+                                context_with_session(&self.context, &self.grant, journal, profiles),
+                                data,
+                            ));
+                        }
+                    }
+                    WorkerOutcome::Failed(WorkerFailure::Unavailable) => {
+                        self.fleet_disconnected = true;
+                        self.next_heartbeat = now;
+                        self.next_check = now + self.fleet_backoff;
+                        self.fleet_backoff = (self.fleet_backoff * 2).min(Duration::from_secs(2));
+                        if now < self.deadline {
+                            return WaitPoll::Pending;
+                        }
+                    }
+                    WorkerOutcome::Failed(cause) => {
+                        if matches!(&cause, WorkerFailure::Remote(code) if code.as_str() == "lease_revoked")
+                        {
+                            let _ = sessions.revoke(&self.session_id);
+                        }
+                        return WaitPoll::Done(failure(
+                            self.request_id.clone(),
+                            remote_failure_body(&cause, RemoteFailureClass::Command),
+                        ));
+                    }
+                    _ => {
+                        return WaitPoll::Done(failure(
+                            self.request_id.clone(),
+                            invalid_remote_response(),
+                        ));
+                    }
+                }
+            }
+        }
+        if now >= self.deadline {
+            if self.fleet_disconnected
+                || self
+                    .fleet_last_contact
+                    .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(3))
+            {
+                return WaitPoll::Done(failure(
+                    self.request_id.clone(),
+                    ErrorBody::new(
+                        "server_unreachable",
+                        true,
+                        "The server could not be reached before the wait ended.",
+                    ),
+                ));
+            }
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context_with_session(&self.context, &self.grant, journal, profiles),
+                json!({"reason": "timeout", "item": null, "waited_seconds": self.timeout.as_secs()}),
+            ));
+        }
+        if self.fleet_reply.is_none() {
+            if let Some(profile) = self.context.profile.as_deref()
+                && let Err(error) = profile_access(journal, profiles, workers, profile)
+            {
+                return WaitPoll::Done(failure(self.request_id.clone(), error));
+            }
+            let heartbeat = now >= self.next_heartbeat;
+            let request = WorkerRequest::Fleet(fleet.request(json!({
+                "kind": "check", "heartbeat": heartbeat, "after_seq": self.after_seq,
+            })));
+            self.fleet_reply = workers.submit(profile_id, request);
+            if self.fleet_reply.is_some() && heartbeat {
+                self.next_heartbeat = now + self.fleet_heartbeat;
+            }
+            self.next_check = now + Duration::from_secs(1);
         }
         WaitPoll::Pending
     }
@@ -6011,6 +6462,9 @@ impl PendingUpload {
                     agent_id: self.agent_id.clone(),
                     upload_id,
                     offset,
+                    manifest_index: entry.manifest_index as u32,
+                    name: entry.name.clone(),
+                    size_bytes: entry.size_bytes,
                     bytes: chunk_bytes,
                 };
                 if let Some(receiver) = workers.submit(&self.profile_id, request) {
@@ -7075,6 +7529,7 @@ type ChecksumAnswer = Receiver<Result<(u64, String), FileFailure>>;
 /// reads the files while the service thread keeps answering, then the same
 /// request runs again with the results. Nothing has changed before that.
 struct PendingChecksums {
+    checked_content: Option<(String, crate::content_guard::Policy)>,
     request_id: String,
     deadline: Instant,
     value: Value,
@@ -7087,6 +7542,7 @@ struct PendingChecksums {
 impl PendingChecksums {
     fn new(value: &Value, paths: Vec<PathBuf>, sync_runtime: &SyncRuntime) -> Self {
         Self {
+            checked_content: None,
             // The request was checked before it could need any file. Preserve
             // previously computed checksums and the original request deadline
             // across re-defers so missing files appearing mid-hash cannot loop
@@ -8111,6 +8567,7 @@ fn needs_a_remote_slot(
 fn changes_the_server(kind: &DeferredKind) -> bool {
     // Without a default, so that a new kind has to be decided.
     match kind {
+        DeferredKind::Fleet { view, .. } => !view,
         DeferredKind::Review { operation_id, .. } => operation_id.is_some(),
         DeferredKind::SharedTaskManage { action, .. } => {
             matches!(
@@ -8909,6 +9366,7 @@ fn dispatch_async(
             | "release"
             | "effect_record"
             | "effect_resolve"
+            | "fleet_agent"
             | "agent_coordination"
             | "agent_transition"
             | "agent_coordination_grant"
@@ -11328,6 +11786,7 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "send")?;
+                crate::content_guard::workspace(Path::new(&grant.root))?.message(value)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -11372,6 +11831,7 @@ fn dispatch_async(
                         fields,
                         paths,
                         names,
+                        sync_runtime.outbound_content_policy.clone(),
                         files,
                         sync_runtime.attachments_full,
                         profile_id,
@@ -11476,6 +11936,7 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "reply")?;
+                crate::content_guard::workspace(Path::new(&grant.root))?.message(value)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -11520,6 +11981,7 @@ fn dispatch_async(
                         fields,
                         paths,
                         names,
+                        sync_runtime.outbound_content_policy.clone(),
                         files,
                         sync_runtime.attachments_full,
                         profile_id,
@@ -11600,6 +12062,7 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "resolve")?;
+                crate::content_guard::workspace(Path::new(&grant.root))?.message(value)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -11835,6 +12298,7 @@ fn dispatch_async(
                 journal,
                 profiles,
                 sessions,
+                workers,
                 &session_token,
             ));
             (success(domain::request_id(), Value::Null), false)
@@ -12644,7 +13108,8 @@ impl PendingIngest {
                     self.refuse(journal, legacy, "invalid_attachment_name");
                     return true;
                 }
-                Some(Err(FileFailure::Changed)) | Some(Err(FileFailure::Io)) | None => {
+                Some(Err(FileFailure::Changed | FileFailure::Io | FileFailure::Content(_)))
+                | None => {
                     self.release(journal, files, spool_dir);
                     record_legacy_error(journal, &self.channel_id, "io_error");
                     legacy.retry(&self.channel_id, vec![self.record.message_id.clone()]);
@@ -13063,7 +13528,7 @@ impl PendingImport {
                                 ));
                                 break;
                             }
-                            Some(Err(FileFailure::Io)) => {
+                            Some(Err(FileFailure::Io | FileFailure::Content(_))) => {
                                 copy_error = Some(service_busy());
                                 break;
                             }
@@ -14103,6 +14568,22 @@ fn remote_command(
         "agent_assign" => Some(agent_assign_command(
             value, request_id, journal, profiles, workers,
         )),
+        "fleet_agent" => Some(agent_fleet_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "fleet" if value["input"]["operation"]["kind"] == "topic_send" => {
+            Some(DispatchResult::Reply(
+                failure(request_id.to_owned(), ErrorBody::session_required()),
+                false,
+            ))
+        }
+        "fleet" => Some(fleet_command(value, request_id, journal, profiles, workers)),
         "web_link" => Some(web_link_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -14332,7 +14813,7 @@ fn dispatch_with(
         DispatchResult::DeferredWait(mut wait) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
             loop {
-                match wait.poll(journal, profiles, sessions) {
+                match wait.poll(journal, profiles, sessions, workers) {
                     WaitPoll::Done(envelope) => break (envelope, false),
                     WaitPoll::Pending if Instant::now() >= deadline => {
                         break (failure(wait.request_id.clone(), service_busy()), false);
@@ -19393,6 +19874,208 @@ fn agent_assign_command(
     }
 }
 
+fn agent_fleet_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let input = (|| -> Result<Value, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "session", "operation"],
+        )?;
+        let operation = value
+            .get("operation")
+            .ok_or_else(ErrorBody::invalid_payload)?;
+        let action = field(operation, "kind")?;
+        let capability = if action == "topic_send" {
+            "send"
+        } else {
+            "wait"
+        };
+        let (context, grant) = authorize_session(sessions, session_token, journal, capability)?;
+        if action == "topic_send" {
+            crate::content_guard::workspace(Path::new(&grant.root))?.message(&operation["post"])?;
+        }
+        let fleet = grant.fleet.ok_or_else(ErrorBody::unsupported_remote)?;
+        let profile = context.profile.ok_or_else(ErrorBody::profile_offline)?;
+        if operation.get("fence").is_some()
+            || !matches!(
+                field(operation, "kind")?,
+                "ack"
+                    | "check"
+                    | "lock_acquire"
+                    | "standby"
+                    | "topic_subscribe"
+                    | "topic_send"
+                    | "topic_read"
+                    | "job"
+            )
+        {
+            return Err(ErrorBody::invalid_payload());
+        }
+        Ok(json!({
+            "version": value["version"], "request_id": request_id, "command": "fleet",
+            "profile": profile, "input": fleet.request(operation.clone()),
+        }))
+    })();
+    match input {
+        Ok(input) => fleet_command(&input, request_id, journal, profiles, workers),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn fleet_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "input"],
+        )?;
+        let input = value.get("input").ok_or_else(ErrorBody::invalid_payload)?;
+        let action = field(input, "action")?;
+        let project = input["project"].as_str().unwrap_or_default();
+        let request = match action {
+            "content_policy_set" => {
+                let rules: crate::content_guard::Rules =
+                    serde_json::from_value(input["policy"].clone())
+                        .map_err(|_| crate::content_guard::invalid_policy())?;
+                rules.compile()?;
+                WorkerRequest::ContentPolicy(json!({
+                    "action": "set", "project": input["project"], "policy": rules,
+                }))
+            }
+            "view" | "create" | "grant" | "attach" | "register" | "mobility"
+                if crate::names::is_valid_short_name(project) =>
+            {
+                WorkerRequest::Fleet(input.clone())
+            }
+            _ => return Err(invalid_request()),
+        };
+        let row = profile_access(journal, profiles, workers, field(value, "profile")?)?;
+        let receiver = workers
+            .submit(&row.profile_id, request)
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+            kind: DeferredKind::Fleet {
+                row,
+                project: project.to_owned(),
+                view: action == "view",
+                attach: action == "attach",
+                mobility: matches!(action, "mobility" | "content_policy_set"),
+            },
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Cache only views authorized by the current local sign-in. A stale view
+/// answers a transport failure with the last successful view of this project.
+fn settle_fleet(
+    journal: &mut Journal,
+    row: &ProfileRow,
+    project: &str,
+    view: bool,
+    attach: bool,
+    mobility: bool,
+    outcome: WorkerOutcome,
+) -> Result<Value, ErrorBody> {
+    if let WorkerOutcome::Failed(cause) = &outcome
+        && !matches!(cause, WorkerFailure::Unavailable | WorkerFailure::Remote(_))
+    {
+        return Err(remote_failure_body(cause, RemoteFailureClass::Command));
+    }
+    let current = profiles::find_by_id(journal.connection(), &row.profile_id)
+        .map_err(profile_error_body)?
+        .filter(|entry| entry.is_connected() && entry.credential_ref == row.credential_ref)
+        .ok_or_else(ErrorBody::reauth_required)?;
+    let sign_in = current
+        .credential_ref
+        .as_deref()
+        .ok_or_else(ErrorBody::reauth_required)?;
+    let db = journal.connection();
+    match outcome {
+        WorkerOutcome::Fleet(result) | WorkerOutcome::ContentPolicy(result)
+            if mobility && result.is_object() =>
+        {
+            Ok(result)
+        }
+        WorkerOutcome::Joined(membership) if attach && membership.name == project => {
+            complete_join(journal, row, &membership)?;
+            Ok(json!({"channel": membership.name, "agent": membership.agent_name}))
+        }
+        WorkerOutcome::Fleet(mut snapshot)
+            if !attach
+                && snapshot["project"] == project
+                && snapshot["roles"].is_array()
+                && snapshot["project_id"]
+                    .as_str()
+                    .is_some_and(crate::server::is_uuid) =>
+        {
+            let checked = now_text();
+            snapshot["checked_at"] = json!(checked);
+            db.execute(
+                "INSERT INTO fleet_snapshots VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (profile_id, project_name) DO UPDATE SET
+                    sign_in = excluded.sign_in, checked_at = excluded.checked_at, snapshot = excluded.snapshot",
+                rusqlite::params![row.profile_id, sign_in, project, checked, snapshot.to_string()],
+            ).map_err(|_| bindings::journal_error())?;
+            Ok(snapshot)
+        }
+        WorkerOutcome::Failed(WorkerFailure::Unavailable) if view => {
+            let cached: Option<String> = db.query_row(
+                "SELECT snapshot FROM fleet_snapshots WHERE profile_id = ?1 AND sign_in = ?2 AND project_name = ?3",
+                rusqlite::params![row.profile_id, sign_in, project],
+                |record| record.get(0),
+            ).optional().map_err(|_| bindings::journal_error())?;
+            match cached {
+                Some(cached) => {
+                    let mut snapshot: Value =
+                        serde_json::from_str(&cached).map_err(|_| bindings::journal_error())?;
+                    snapshot["stale"] = json!(true);
+                    Ok(snapshot)
+                }
+                None => Err(remote_failure_body(
+                    &WorkerFailure::Unavailable,
+                    RemoteFailureClass::Command,
+                )),
+            }
+        }
+        WorkerOutcome::Failed(cause) => {
+            if matches!(&cause, WorkerFailure::Remote(code) if matches!(code.as_str(), "not_found" | "forbidden"))
+                && view
+            {
+                db.execute(
+                    "DELETE FROM fleet_snapshots WHERE profile_id = ?1 AND project_name = ?2",
+                    rusqlite::params![row.profile_id, project],
+                )
+                .map_err(|_| bindings::journal_error())?;
+            }
+            Err(remote_failure_body(&cause, RemoteFailureClass::Command))
+        }
+        WorkerOutcome::Panicked => Err(ErrorBody::reauth_required()),
+        _ => Err(invalid_remote_response()),
+    }
+}
+
 /// Ask the server for a one-use link to its web app.
 fn web_link_command(
     value: &Value,
@@ -20252,6 +20935,22 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
         WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
         WorkerFailure::Locked => credential_store_unavailable(),
         WorkerFailure::Remote(refusal) => {
+            if refusal == "content_policy_rejected" {
+                return refusal
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.violation.as_ref())
+                    .map_or_else(
+                        || {
+                            ErrorBody::new(
+                                "content_policy_rejected",
+                                false,
+                                "This content was refused by the pre-send policy.",
+                            )
+                        },
+                        |v| v.error(),
+                    );
+            }
             let error = ErrorBody::invite_error(refusal);
             let Some(details) = &refusal.details else {
                 return error;
@@ -21029,6 +21728,40 @@ fn resolve_deferred(
                 }
             })();
             command_result(request_id, result.map(|()| json!({})))
+        }
+        DeferredKind::Fleet {
+            row,
+            project,
+            view,
+            attach,
+            mobility,
+        } => {
+            if superseded[0] || sync_runtime.pending_logout.contains_key(&row.profile_id) {
+                return failure(request_id, ErrorBody::reauth_required());
+            }
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            let result = apply_worker_status_guarded(
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+                wake,
+            )
+            .and_then(|()| {
+                settle_fleet(
+                    journal,
+                    &row,
+                    &project,
+                    view,
+                    attach,
+                    mobility,
+                    report.outcome,
+                )
+            });
+            command_result(request_id, result)
         }
         DeferredKind::WebLink => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
@@ -24282,6 +25015,7 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::JoinPreview
         | DeferredKind::ChannelList
         | DeferredKind::WebLink
+        | DeferredKind::Fleet { .. }
         | DeferredKind::SharedMemory { .. }
         | DeferredKind::Roster { .. }
         | DeferredKind::Receipt { .. }
@@ -28467,9 +29201,10 @@ fn wait_command(
     journal: &Journal,
     profiles: &ProfileRuntime,
     sessions: &mut Sessions,
+    workers: &mut WorkerRegistry,
     session_token: &str,
 ) -> DispatchResult {
-    let result = (|| -> Result<(bindings::Context, Grant, i64, u64), ErrorBody> {
+    let result = (|| -> Result<(bindings::Context, Grant, i64, u64, u64), ErrorBody> {
         let mut allowed = crate::contract::ENVELOPE_FIELDS.to_vec();
         allowed.extend_from_slice(crate::contract::WAIT_FIELDS);
         reject_fields(value, &allowed)?;
@@ -28486,6 +29221,15 @@ fn wait_command(
             }
             Some(_) => return Err(invalid_request()),
         };
+        let heartbeat = match value.get("heartbeat_seconds") {
+            None => crate::contract::DEFAULT_FLEET_HEARTBEAT_SECONDS,
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| {
+                    (1..=crate::contract::MAX_FLEET_HEARTBEAT_SECONDS).contains(seconds)
+                })
+                .ok_or_else(invalid_request)?,
+        };
         let explicit_after = match value.get("after_seq") {
             None | Some(Value::Null) => None,
             Some(Value::Number(number)) => {
@@ -28498,16 +29242,18 @@ fn wait_command(
             Some(_) => return Err(invalid_request()),
         };
         let (context, grant) = authorize_session(sessions, session_token, journal, "wait")?;
-        let head =
-            messages::addressed_head(journal.connection(), &context.channel_id, &context.agent_id)?;
-        Ok((
-            context,
-            grant,
-            explicit_after.unwrap_or(head),
-            timeout_seconds,
-        ))
+        let after = match (explicit_after, grant.fleet.is_some()) {
+            (Some(sequence), _) => sequence,
+            (None, true) => 0,
+            (None, false) => messages::addressed_head(
+                journal.connection(),
+                &context.channel_id,
+                &context.agent_id,
+            )?,
+        };
+        Ok((context, grant, after, timeout_seconds, heartbeat))
     })();
-    let (context, grant, after_seq, timeout_seconds) = match result {
+    let (context, grant, after_seq, timeout_seconds, heartbeat) = match result {
         Ok(parsed) => parsed,
         Err(error) => return DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     };
@@ -28523,9 +29269,15 @@ fn wait_command(
         started,
         deadline: started + Duration::from_secs(timeout_seconds),
         next_check: started,
+        fleet_reply: None,
+        fleet_heartbeat: Duration::from_secs(heartbeat),
+        next_heartbeat: started,
+        fleet_last_contact: None,
+        fleet_backoff: WAIT_POLL_INTERVAL,
+        fleet_disconnected: false,
     };
     // An item already above `after_seq` answers without deferring.
-    match pending.poll(journal, profiles, sessions) {
+    match pending.poll(journal, profiles, sessions, workers) {
         WaitPoll::Done(envelope) => DispatchResult::Reply(envelope, false),
         WaitPoll::Pending => DispatchResult::DeferredWait(Box::new(pending)),
     }
@@ -28587,6 +29339,7 @@ fn start_attachment(
     fields: Map<String, Value>,
     paths: Vec<String>,
     names: Vec<String>,
+    mut content_policy: crate::content_guard::Policy,
     files: &FilePool,
     full: bool,
     profile_id: Option<String>,
@@ -28597,6 +29350,19 @@ fn start_attachment(
     }
     let attribution = message_attribution(&grant);
     let root = PathBuf::from(&grant.root);
+    match crate::content_guard::workspace(&root) {
+        Ok(policy) => content_policy.extend(policy),
+        Err(error) => return DispatchResult::Reply(failure(request_id, error), false),
+    }
+    for (index, name) in names.iter().enumerate() {
+        if let Err(violation) = content_policy.scan(
+            crate::content_guard::Field::AttachmentName,
+            name,
+            Some(index as u32 + 1),
+        ) {
+            return DispatchResult::Reply(failure(request_id, violation.error()), false);
+        }
+    }
     let mut receivers: Vec<Option<Receiver<Result<SourceInfo, FileFailure>>>> =
         Vec::with_capacity(paths.len());
     for path in &paths {
@@ -28619,6 +29385,7 @@ fn start_attachment(
         command,
         fields,
         names,
+        content_policy,
         candidates: Vec::new(),
         spool_ids: Vec::new(),
         phase: AttachPhase::Inspect { receivers, results },
@@ -28882,6 +29649,7 @@ mod tests {
             hostname: "host-synthetic".into(),
             device_id: "00000000-0000-4000-8000-0000000000d1".into(),
             root: "/synthetic/workspace".into(),
+            fleet: None,
             actions: vec!["attachment".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
             issued_at_millis: 0,
@@ -40352,6 +41120,7 @@ mod tests {
             hostname: "host-synthetic".into(),
             device_id: "00000000-0000-4000-8000-0000000000d1".into(),
             root: "/synthetic/workspace".into(),
+            fleet: None,
             actions: vec!["attachment".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
             issued_at_millis: 0,
@@ -45535,6 +46304,7 @@ mod tests {
             }))
             .unwrap();
             let mut attach = PendingAttach {
+                content_policy: Default::default(),
                 request_id: Uuid::new_v4().to_string(),
                 connection: None,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -45991,6 +46761,7 @@ mod tests {
             fields.insert("body".into(), json!("hi"));
             fields.insert("allow_queue".into(), json!(true));
             let mut attach = PendingAttach {
+                content_policy: Default::default(),
                 request_id: Uuid::new_v4().to_string(),
                 connection: None,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -47122,6 +47893,7 @@ mod tests {
             fields.insert("operation_id".into(), json!(Uuid::new_v4().to_string()));
             fields.insert("body".into(), json!("hi"));
             let mut attach = PendingAttach {
+                content_policy: Default::default(),
                 request_id: Uuid::new_v4().to_string(),
                 connection: None,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -50585,6 +51357,7 @@ mod tests {
                 hostname: "host".to_owned(),
                 device_id: Uuid::new_v4().to_string(),
                 root: ws.to_string_lossy().to_string(),
+                fleet: None,
                 actions: vec!["context".into(), "inbox".into(), "wait".into()],
                 expires_at: Instant::now() + Duration::from_secs(60),
                 issued_at_millis: 0,

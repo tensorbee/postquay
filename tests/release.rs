@@ -219,8 +219,6 @@ fn fixture(directory: &Path, key_id: &str, release_seq: u64) -> Fixture {
             "synthetic",
             "--local-schema-min",
             "1",
-            "--local-schema-max",
-            "32",
             "--protocol-major",
             "1",
         ])
@@ -489,8 +487,6 @@ fn tampered_archive_is_refused_before_execution() {
                 "2099-01-01T00:00:00Z",
                 "--local-schema-min",
                 "1",
-                "--local-schema-max",
-                "32",
                 "--protocol-major",
                 "1",
             ])

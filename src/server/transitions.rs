@@ -7232,7 +7232,30 @@ mod tests {
         // Rewind to schema 28 and re-run migrate() to test 029 backfill directly.
         connection
             .execute_batch(
-                "ALTER TABLE work_assignments DROP COLUMN reconcile_required;
+                "DROP TABLE project_content_policies;
+                 DROP TABLE organisation_content_policies;
+                 DROP TABLE fleet_approval_observations;
+                 DROP TABLE fleet_topic_deliveries;
+                 DROP TABLE fleet_topic_messages;
+                 DROP TABLE fleet_topic_subscriptions;
+                 DROP TABLE fleet_topics;
+                 DROP TABLE fleet_lock_reclaims;
+                 DROP TABLE fleet_locks;
+                 DROP TABLE fleet_coordinator_alerts;
+                 DROP TABLE fleet_deputies;
+                 DROP TABLE fleet_coordinators;
+                 DROP TABLE fleet_handovers;
+                 DROP TRIGGER delete_implicit_project_with_channel;
+                 DROP TRIGGER channel_project_same_org;
+                 DROP TRIGGER project_from_legacy_channel;
+                 DROP INDEX channels_by_project;
+                 ALTER TABLE channels DROP COLUMN project_id;
+                 DROP TABLE role_leases;
+                 DROP TABLE project_roles;
+                 DROP TABLE project_repositories;
+                 DROP TABLE project_memberships;
+                 DROP TABLE projects;
+                 ALTER TABLE work_assignments DROP COLUMN reconcile_required;
                  DROP TABLE review_receipts;
                  DROP TABLE review_events;
                  DROP TABLE review_findings;

@@ -153,6 +153,7 @@ impl Computer {
 
 impl Computer {
     /// Run one agent command as the agent set up in this folder.
+    #[track_caller]
     fn agent(&self, args: &[&str], input: &str) -> Value {
         let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
         full.extend(args);
@@ -227,6 +228,7 @@ impl Drop for Computer {
     }
 }
 
+#[track_caller]
 fn text(output: &Output) -> String {
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
@@ -246,6 +248,144 @@ fn error_code(output: &Output) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("refusal has no error code: {value}"))
         .to_owned()
+}
+
+#[test]
+fn project_role_onboarding_installs_project_local_skill_and_mcp() {
+    let computer = Computer::new();
+    for (host, program, config, fixture) in [
+        (
+            "claude-code",
+            "claude",
+            ".mcp.json",
+            r#"{"mcpServers":{},"unrelated":true}"#,
+        ),
+        (
+            "codex",
+            "codex",
+            ".codex/config.toml",
+            "# keep this comment\nunrelated = true\n",
+        ),
+    ] {
+        let project = computer.folder.path().join(host);
+        fs::create_dir(&project).expect("workspace");
+        let config = project.join(config);
+        fs::create_dir_all(config.parent().unwrap()).expect("harness config directory");
+        fs::write(&config, fixture).expect("prior harness configuration");
+        let args = [
+            "here",
+            "--local",
+            "--project",
+            "sample-fleet",
+            "--role",
+            host,
+            "--harness",
+            "auto",
+            "--yes",
+        ];
+        let result = text(&computer.run_in(&project, &args, ""));
+        assert!(
+            result.contains(&format!("postquay run {program}")),
+            "{result}"
+        );
+        let skill_dir = if host == "claude-code" {
+            ".claude/skills"
+        } else {
+            ".agents/skills"
+        };
+        assert!(project.join(skill_dir).join("postquay/SKILL.md").is_file());
+        let original = fs::read_to_string(&config).expect("managed configuration");
+        if host == "codex" {
+            let value: toml::Value = toml::from_str(&original).expect("Codex configuration");
+            assert_eq!(value["unrelated"].as_bool(), Some(true));
+            assert!(original.contains("# keep this comment"));
+            let server = &value["mcp_servers"]["postquay"];
+            assert_eq!(server["args"][0].as_str(), Some("agent"));
+            assert_eq!(server["args"][1].as_str(), Some("mcp"));
+        } else {
+            let value: Value = serde_json::from_str(&original).expect("MCP configuration");
+            assert_eq!(value["unrelated"], true);
+            assert_eq!(
+                value["mcpServers"]["postquay"]["args"],
+                serde_json::json!(["agent", "mcp"])
+            );
+        }
+        let record_path = project.join(".postquay/fleet-binding.json");
+        let binding = fs::read_to_string(&record_path).expect("role binding");
+        let value: Value = serde_json::from_str(&binding).unwrap();
+        assert_eq!(value["project"], "sample-fleet");
+        assert_eq!(value["role"], host);
+        assert_eq!(value["harness"], host);
+        text(&computer.run_in(&project, &args, ""));
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(fs::read_to_string(&record_path).unwrap(), binding);
+    }
+}
+
+#[test]
+fn antigravity_acp_receives_the_bound_postquay_mcp_server() {
+    let computer = Computer::new();
+    let root = computer.folder.path().canonicalize().unwrap();
+    let setup = text(&computer.run(&[
+        "here",
+        "--local",
+        "--project",
+        "acp-fleet",
+        "--role",
+        "builder",
+        "--harness",
+        "antigravity",
+        "--yes",
+    ]));
+    assert!(setup.contains("postquay run agy acp"), "{setup}");
+    assert!(root.join(".agents/skills/postquay/SKILL.md").is_file());
+    assert!(root.join(".postquay/antigravity-mcp.json").is_file());
+    assert!(!root.join(".gemini/config/mcp_config.json").exists());
+
+    let agy = root.join("agy");
+    fs::write(&agy, r#"#!/usr/bin/env python3
+import json
+import subprocess
+import sys
+request = json.loads(sys.stdin.readline())
+servers = request["params"]["mcpServers"]
+postquay = next(server for server in servers if server["name"] == "postquay")
+messages = [
+  {"jsonrpc":"2.0","id":1,"method":"initialize",
+   "params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}},
+  {"jsonrpc":"2.0","method":"notifications/initialized"},
+  {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+]
+mcp = subprocess.run([postquay["command"], *postquay["args"]],
+    input="".join(json.dumps(message) + "\n" for message in messages),
+    text=True, capture_output=True, close_fds=True, check=True)
+last = json.loads(mcp.stdout.splitlines()[-1])
+print(json.dumps({"names":[server["name"] for server in servers], "tools":last["result"]["tools"]}))
+"#).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let request =
+        |folder: &Path| {
+            serde_json::json!({
+        "jsonrpc":"2.0", "id":1, "method":"session/new",
+        "params":{
+            "cwd":folder,
+            "mcpServers":[{"name":"existing", "command":"/usr/bin/false", "args":[], "env":[]}]
+        },
+    }).to_string() + "\n"
+        };
+    let args = ["run", agy.to_str().unwrap(), "acp"];
+    let result = text(&computer.run_in(&root, &args, &request(&root)));
+    let result: Value = serde_json::from_str(&result).expect("ACP fixture output");
+    assert_eq!(result["names"], serde_json::json!(["existing", "postquay"]));
+    assert!(
+        result["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    let other = private_tempdir();
+    let refused = computer.run_in(&root, &args, &request(other.path()));
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
 }
 
 #[test]
@@ -309,6 +449,37 @@ fn a_new_person_needs_one_link_and_two_commands() {
     fs::create_dir(&inner).expect("folder");
     let place = text(&sam.run_in(&inner, &["run", "pwd"], ""));
     assert!(place.trim().ends_with("/inner"), "{place}");
+
+    text(&sam.run(&["project", "create", "fixture-fleet", "--agent", "web"]));
+    let fleet = private_tempdir();
+    let fleet_ready = text(&sam.run_in(
+        fleet.path(),
+        &[
+            "here",
+            "--project",
+            "fixture-fleet",
+            "--role",
+            "builder",
+            "--harness",
+            "codex",
+            "--yes",
+        ],
+        "",
+    ));
+    assert!(fleet_ready.contains("role builder in project fixture-fleet"));
+    let context = text(&sam.run_in(
+        fleet.path(),
+        &[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "context",
+            "--json",
+        ],
+        "",
+    ));
+    assert!(context.contains("\"fixture-fleet\""));
+    assert!(fleet.path().join(".codex/config.toml").is_file());
 
     // A second person joins the same channel by name.
     let maya = Computer::new();
@@ -996,11 +1167,25 @@ fn two_computers_see_the_same_explicit_shared_task() {
         "operation_id": Uuid::new_v4().to_string(), "task_id": task,
         "destination_binding": destination, "event_ids": [shareable["event_id"]],
     });
-    let preview = |choice: &Value| operator("task_operator_share_preview", choice.clone());
+    let share_command = |verb: &str, input: &Value| {
+        let output = owner.run_in(
+            local.path(),
+            &["task", verb, "--stdin", "--json"],
+            &input.to_string(),
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).expect("share CLI envelope");
+        assert_eq!(
+            output.status.success(),
+            envelope["ok"] == true,
+            "{envelope}"
+        );
+        envelope
+    };
+    let preview = |choice: &Value| share_command("share-preview", choice);
     let confirm = |choice: &Value, preview: &Value| {
-        operator(
-            "task_operator_share_confirm",
-            json!({
+        share_command(
+            "share-confirm",
+            &json!({
                 "choice": choice, "digest": preview["data"]["digest"], "confirm": "SHARE",
             }),
         )
@@ -1891,4 +2076,689 @@ exec "$3" agent review show --id "$4" --json"#,
     ]);
     assert!(!withdrawn.status.success(), "{withdrawn:?}");
     assert!(!String::from_utf8_lossy(&withdrawn.stdout).contains("Reviewed revision B."));
+}
+
+#[test]
+fn fleet_projects_isolate_overlapping_roles_and_survive_restarts() {
+    if !inside_disposable_keyring("fleet_projects_isolate_overlapping_roles_and_survive_restarts") {
+        return;
+    }
+    unlock_keyring();
+    let (server, _) = start_server();
+    let config = server
+        .directory
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("server.toml");
+    let origin = server.pin_origin(&config);
+    let admin = Computer::new();
+    let member = Computer::new();
+    text(&admin.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&member.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));
+
+    let teams = private_tempdir();
+    for (project, branch) in [
+        ("app-fleet", "synthetic-app"),
+        ("infra-fleet", "synthetic-infra"),
+    ] {
+        text(&admin.run(&["project", "create", project, "--agent", "operator"]));
+        assert_eq!(
+            error_code(&member.run(&["fleet", "--project", project, "--json"])),
+            "not_found",
+        );
+        for (role, harness) in [("infra", "codex"), ("build", "claude-code")] {
+            let repo = teams.path().join(format!("{project}-{role}"));
+            fs::create_dir(&repo).unwrap();
+            let git = Command::new("git")
+                .args(["init", "--initial-branch", branch, "--quiet"])
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(git.success());
+            text(&admin.run_in(
+                &repo,
+                &[
+                    "here",
+                    "--project",
+                    project,
+                    "--role",
+                    role,
+                    "--harness",
+                    harness,
+                    "--yes",
+                ],
+                "",
+            ));
+        }
+    }
+
+    let read = |computer: &Computer, cwd: &Path, args: &[&str]| -> Value {
+        serde_json::from_str::<Value>(&text(&computer.run_in(cwd, args, ""))).unwrap()["data"]
+            .clone()
+    };
+    let alpha_repo = teams.path().join("app-fleet-infra");
+    let before = read(&admin, &alpha_repo, &["fleet", "--json"]);
+    let beta = read(
+        &admin,
+        admin.folder.path(),
+        &["fleet", "--project", "infra-fleet", "--json"],
+    );
+    assert_ne!(before["project_id"], beta["project_id"]);
+    assert_eq!(before["roles"].as_array().unwrap().len(), 2);
+    assert_eq!(beta["roles"].as_array().unwrap().len(), 2);
+    for (index, role, harness, program) in [
+        (0, "build", "claude-code", "claude"),
+        (1, "infra", "codex", "codex"),
+    ] {
+        let item = &before["roles"][index];
+        assert_eq!(item["role"], role);
+        assert_eq!(item["harness"], harness);
+        assert_eq!(item["repo"], format!("app-fleet-{role}"));
+        assert_eq!(item["branch"], "synthetic-app");
+        assert_eq!(item["resume_command"], format!("postquay run {program}"));
+        assert!(
+            item["machine_name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+        );
+        assert_eq!(beta["roles"][index]["role"], role);
+        assert_eq!(beta["roles"][index]["branch"], "synthetic-infra");
+    }
+
+    let member_id: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    text(&admin.run(&["project", "grant", "app-fleet", &member_id]));
+    assert_eq!(
+        read(
+            &member,
+            member.folder.path(),
+            &["fleet", "--project", "app-fleet", "--json"]
+        )["roles"],
+        before["roles"]
+    );
+    assert_eq!(
+        error_code(&member.run(&[
+            "here",
+            "--project",
+            "infra-fleet",
+            "--role",
+            "infra",
+            "--harness",
+            "codex",
+            "--yes"
+        ])),
+        "not_found"
+    );
+    assert_eq!(
+        error_code(&member.run(&[
+            "here",
+            "--project",
+            "app-fleet",
+            "--role",
+            "infra",
+            "--harness",
+            "codex",
+            "--yes"
+        ])),
+        "role_held"
+    );
+
+    let server = server.restart();
+    text(&admin.run(&["service", "stop"]));
+    let refreshed = read(&admin, &alpha_repo, &["fleet", "--json"]);
+    assert_eq!(refreshed["stale"], false);
+    assert_eq!(refreshed["roles"], before["roles"]);
+
+    let (status, _, _data) = server.stop_keep_directory();
+    assert!(status.is_some_and(|status| status.success()));
+    text(&admin.run(&["service", "stop"]));
+    let cached = read(&admin, &alpha_repo, &["fleet", "--json"]);
+    assert_eq!(cached["stale"], true);
+    assert_eq!(cached["checked_at"], refreshed["checked_at"]);
+    assert_eq!(cached["roles"], refreshed["roles"]);
+}
+
+#[test]
+fn role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working() {
+    if !inside_disposable_keyring(
+        "role_handover_revokes_waiter_and_coordinator_recovery_keeps_spokes_working",
+    ) {
+        return;
+    }
+    use std::time::{Duration, Instant};
+
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let old = Computer::new();
+    let replacement = Computer::new();
+    let spoke = Computer::new();
+    for (home, who) in [(&old, "sam"), (&replacement, "sam"), (&spoke, "maya")] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    text(&old.run(&["project", "create", "launch-fleet", "--agent", "operator"]));
+    let member: String = server
+        .open_db()
+        .query_row(
+            "SELECT account_id FROM accounts WHERE subject = 'maya'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    text(&old.run(&["project", "grant", "launch-fleet", &member]));
+    for (home, role) in [(&old, "infra"), (&spoke, "build")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "launch-fleet",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&old.run(&[
+        "coordinator",
+        "configure",
+        "infra",
+        "--project",
+        "launch-fleet",
+        "--deputies",
+        "build",
+    ]));
+
+    let send = |subject: &str| {
+        let content = serde_json::json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "to": "operator", "kind": "question", "subject": subject, "body": "Synthetic fleet work",
+        });
+        spoke.agent(&["send", "--stdin"], &content.to_string())
+    };
+    let check = |home: &Computer| {
+        serde_json::from_str::<Value>(&text(&home.run(&["role", "check", "--json"]))).unwrap()["data"].clone()
+    };
+    let first = send("First synthetic question");
+    let seen = check(&old);
+    assert_eq!(
+        seen["item"]["message_id"], first["message_id"],
+        "{seen} {first}"
+    );
+    let first_seq = seen["item"]["seq"].as_i64().unwrap().to_string();
+    text(&old.run(&["role", "ack", &first_seq, "--json"]));
+
+    let bin = env!("CARGO_BIN_EXE_postquay");
+    let mut waiter = Command::new(bin)
+        .args(["run", bin, "agent", "wait", "--timeout", "20", "--json"])
+        .current_dir(old.folder.path())
+        .env("POSTQUAY_HOME", old.home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(waiter.try_wait().unwrap().is_none());
+    let op = uuid::Uuid::new_v4().to_string();
+    let command = [
+        "role",
+        "claim",
+        "infra",
+        "--project",
+        "launch-fleet",
+        "--force-handover",
+        "--harness",
+        "codex",
+        "--operation-id",
+        &op,
+        "--expected-epoch",
+        "1",
+        "--json",
+    ];
+    let moved: Value = serde_json::from_str(&text(&replacement.run(&command))).unwrap();
+    assert_eq!(moved["data"]["lease_epoch"], 2);
+    assert_eq!(
+        moved["data"]["acknowledged_seq"]
+            .as_i64()
+            .unwrap()
+            .to_string(),
+        first_seq
+    );
+    let retried: Value = serde_json::from_str(&text(&replacement.run(&command))).unwrap();
+    assert_eq!(retried["data"]["replayed"], true);
+    assert_eq!(retried["data"]["lease_epoch"], 2);
+    let ended = waiter.wait_with_output().unwrap();
+    assert_eq!(ended.status.code(), Some(13), "{ended:?}");
+    assert_eq!(error_code(&ended), "lease_revoked");
+    let second = send("Second synthetic question");
+    let resumed = check(&replacement);
+    assert_eq!(
+        resumed["item"]["message_id"], second["message_id"],
+        "{resumed} {second}"
+    );
+    text(&replacement.run(&[
+        "role",
+        "ack",
+        &resumed["item"]["seq"].as_i64().unwrap().to_string(),
+        "--json",
+    ]));
+    assert_eq!(check(&replacement)["reason"], "idle");
+
+    text(&replacement.run(&["lock", "acquire", "branch/main", "--json"]));
+    server.open_db().execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'infra'",
+        [],
+    ).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let alerts: i64 = server
+            .open_db()
+            .query_row("SELECT count(*) FROM fleet_coordinator_alerts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        if alerts == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing durable coordinator alert"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let scoped = spoke.run(&["run", bin, "role", "check", "--json"]);
+    let alert = serde_json::from_str::<Value>(&text(&scoped)).unwrap()["data"].clone();
+    assert_eq!(alert["reason"], "coordinator_offline", "{alert}");
+    let stale = replacement.run(&["role", "check", "--coordinator-revision", "2", "--json"]);
+    assert_eq!(error_code(&stale), "coordinator_superseded");
+    assert!(send("Spoke can still send")["message_id"].is_string());
+    text(&spoke.run(&["lock", "acquire", "branch/spoke", "--json"]));
+    let locks: Value =
+        serde_json::from_str(&text(&spoke.run(&["lock", "list", "--json"]))).unwrap();
+    assert_eq!(
+        locks["data"]["locks"][0]["status"], "holder_offline",
+        "{locks}"
+    );
+    assert_eq!(
+        error_code(&spoke.run(&["lock", "acquire", "branch/main", "--json"])),
+        "lock_held"
+    );
+    assert_eq!(
+        error_code(&spoke.run(&["coordinator", "claim", "--json"])),
+        "forbidden"
+    );
+    let promoted: Value = serde_json::from_str(&text(&old.run(&[
+        "coordinator",
+        "grant",
+        "build",
+        "--project",
+        "launch-fleet",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(promoted["data"]["role"], "build");
+    assert_eq!(promoted["data"]["coordinator_revision"], 4);
+    let reason = "Replace unreachable holder after the synthetic check";
+    text(&old.run(&[
+        "lock",
+        "reclaim",
+        "branch/main",
+        "--project",
+        "launch-fleet",
+        "--force",
+        "--reason",
+        reason,
+        "--json",
+    ]));
+    let recorded: (String, i64, String, bool) = server.open_db().query_row(
+        "SELECT holder_role, holder_epoch, reason, actor_account_id <> '' FROM fleet_lock_reclaims",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(recorded, ("infra".into(), 2, reason.into(), true));
+    text(&spoke.run(&["lock", "acquire", "branch/main", "--json"]));
+}
+
+#[test]
+fn fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes() {
+    if !inside_disposable_keyring(
+        "fleet_wake_routes_topics_and_distinguishes_job_health_and_wait_outcomes",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let publisher = Computer::new();
+    let build = Computer::new();
+    let docs = Computer::new();
+    for (home, who) in [(&publisher, "sam"), (&build, "maya"), (&docs, "lee")] {
+        text(&home.run(&["connect", &invite_link(&origin, who), "--yes"]));
+    }
+    text(&publisher.run(&["project", "create", "release-fleet", "--agent", "lead"]));
+    for who in ["maya", "lee"] {
+        let member: String = server
+            .open_db()
+            .query_row(
+                "SELECT account_id FROM accounts WHERE subject = ?1",
+                [who],
+                |row| row.get(0),
+            )
+            .unwrap();
+        text(&publisher.run(&["project", "grant", "release-fleet", &member]));
+    }
+    for (home, role) in [(&publisher, "lead"), (&build, "build"), (&docs, "docs")] {
+        text(&home.run(&[
+            "here",
+            "--project",
+            "release-fleet",
+            "--role",
+            role,
+            "--harness",
+            "codex",
+            "--yes",
+        ]));
+    }
+    text(&publisher.run(&[
+        "topic",
+        "create",
+        "#releases",
+        "--project",
+        "release-fleet",
+        "--json",
+    ]));
+    for home in [&build, &docs] {
+        assert_eq!(
+            home.agent(&["topic", "subscribe", "#releases"], "")["topic"],
+            "releases"
+        );
+    }
+    let view = |home: &Computer| -> Value {
+        serde_json::from_str::<Value>(&text(&home.run(&["fleet", "--json"]))).unwrap()["data"]
+            .clone()
+    };
+    let first_view = view(&publisher);
+    let repository = first_view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["role"] == "lead")
+        .unwrap()["repo"]
+        .clone();
+    let payload = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "to": "#releases", "kind": "status", "subject": "Synthetic release ready",
+        "body": "@build check the disposable candidate", "mentions": ["build", "@build"],
+        "blocking": true, "priority": "urgent",
+        "git_ref": {"repo": repository, "branch": "fixture", "commit_sha": "a".repeat(40)},
+    });
+    let sent = publisher.agent(&["send", "--stdin"], &payload.to_string());
+    let replayed = publisher.agent(&["send", "--stdin"], &payload.to_string());
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["message_id"], sent["message_id"]);
+    let row_counts: (i64, i64) = server.open_db().query_row(
+        "SELECT (SELECT count(*) FROM fleet_topic_messages), (SELECT count(*) FROM fleet_topic_deliveries)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(row_counts, (1, 2));
+
+    let wait = |home: &Computer, seconds: &str, exit: i32| -> Value {
+        let output = home.run(&[
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "wait",
+            "--heartbeat",
+            "1s",
+            "--timeout",
+            seconds,
+            "--json",
+        ]);
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    for home in [&build, &docs] {
+        let item = wait(home, "4", 10)["data"]["item"].clone();
+        assert_eq!(item["message_id"], sent["message_id"]);
+        assert_eq!(item["topic"], "releases");
+        assert_eq!(item["blocking"], true);
+        assert_eq!(item["priority"], "urgent");
+        assert_eq!(item["mentions"], serde_json::json!(["build"]));
+        assert_eq!(item["git_ref"]["branch"], "fixture");
+        let id = item["message_id"].as_str().unwrap();
+        assert_eq!(
+            home.agent(&["topic", "show", id], "")["subject"],
+            "Synthetic release ready"
+        );
+        let seq = item["seq"].as_i64().unwrap().to_string();
+        assert_eq!(home.agent(&["ack", &seq, "--topic"], "")["stream"], "topic");
+    }
+    text(&build.run(&["service", "stop"]));
+    assert_eq!(view(&build)["project"], "release-fleet");
+    assert_eq!(wait(&build, "2", 0)["data"]["reason"], "timeout");
+
+    assert_eq!(
+        build.agent(&["job", "start", "--label", "Synthetic build"], "")["status"],
+        "building"
+    );
+    let progress = build.agent(
+        &[
+            "job",
+            "progress",
+            "--label",
+            "Synthetic build",
+            "--stage",
+            "link",
+            "--percent",
+            "60",
+        ],
+        "",
+    );
+    assert_eq!(progress["percent"], 60);
+    let job = |view: Value| {
+        view["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|role| role["role"] == "build")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(job(view(&build))["job"]["stage"], "link");
+    server.open_db().execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'build'",
+        [],
+    ).unwrap();
+    assert_eq!(job(view(&build))["status"], "stalled");
+    assert_eq!(wait(&build, "2", 0)["data"]["reason"], "timeout");
+    assert_eq!(job(view(&build))["status"], "building");
+    assert_eq!(
+        build.agent(&["job", "finish", "--label", "Synthetic build"], "")["status"],
+        "finished"
+    );
+
+    let approval = uuid::Uuid::new_v4().to_string();
+    server
+        .open_db()
+        .execute(
+            "INSERT INTO approvals (approval_id, org_id, account_id, channel_id, action, digest,
+             summary_json, created_at, expires_at, method, approved_at)
+         SELECT ?1, c.org_id, a.account_id, c.channel_id, 'archive', 'fixture', '{}',
+             '2027-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'server', '2027-01-01T00:00:01Z'
+         FROM accounts a JOIN channels c ON c.name = 'release-fleet' WHERE a.subject = 'maya'",
+            [&approval],
+        )
+        .unwrap();
+    let approved = wait(&build, "4", 11);
+    assert_eq!(approved["data"]["reason"], "approval_decided");
+    assert_eq!(approved["data"]["item"]["approval_id"], approval);
+
+    text(&publisher.run(&[
+        "coordinator",
+        "configure",
+        "lead",
+        "--project",
+        "release-fleet",
+        "--deputies",
+        "build",
+    ]));
+    server.open_db().execute(
+        "UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'lead'", [],
+    ).unwrap();
+    assert_eq!(
+        wait(&build, "4", 12)["data"]["reason"],
+        "coordinator_offline"
+    );
+    let (status, _, _data) = server.stop_keep_directory();
+    assert!(status.is_some_and(|exit| exit.success()));
+    assert_eq!(wait(&build, "4", 4)["error"]["code"], "server_unreachable");
+}
+
+#[test]
+fn pre_send_policy_blocks_cli_and_daemon_before_queue_and_spool_writes() {
+    if !inside_disposable_keyring(
+        "pre_send_policy_blocks_cli_and_daemon_before_queue_and_spool_writes",
+    ) {
+        return;
+    }
+    unlock_keyring();
+    let (server, origin) = start_server();
+    let home = Computer::new();
+    text(&home.run(&["connect", &invite_link(&origin, "sam"), "--yes"]));
+    text(&home.run(&["project", "create", "guard-fleet", "--agent", "lead"]));
+    text(&home.run(&[
+        "here",
+        "--project",
+        "guard-fleet",
+        "--role",
+        "lead",
+        "--harness",
+        "codex",
+        "--yes",
+    ]));
+
+    let set = |project: Option<&str>, pattern: &str, rule: &str| {
+        let mut args = vec!["policy", "set", "--stdin", "--json"];
+        if let Some(project) = project {
+            args.extend(["--project", project]);
+        }
+        text(
+            &home.run_in(
+                home.folder.path(),
+                &args,
+                &serde_json::json!({
+                    "rules": [{"id": rule, "pattern": pattern}]
+                })
+                .to_string(),
+            ),
+        );
+    };
+    set(None, "retired[ ]org[ ]phrase", "org-language");
+    set(
+        Some("guard-fleet"),
+        "retired[ ]project[ ]phrase",
+        "project-language",
+    );
+    let local = home.folder.path().join(".postquay");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("policy.toml"),
+        "[[rules]]\nid = 'workspace-language'\npattern = 'retired[ ]local[ ]phrase'\n",
+    )
+    .unwrap();
+
+    let marker = format!("AKIA{}", "W".repeat(16));
+    let attach = "synthetic.txt";
+    fs::write(
+        home.folder.path().join(attach),
+        format!("Report\n{marker}\n"),
+    )
+    .unwrap();
+    let run_send = |body: &str, attachment: Option<&str>| {
+        let mut args = vec![
+            "run",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+        ];
+        if let Some(attachment) = attachment {
+            args.extend(["--attach", attachment]);
+        }
+        home.run_in(
+            home.folder.path(),
+            &args,
+            &serde_json::json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(), "kind": "status", "to": "*",
+                "subject": "Synthetic guard check", "body": body,
+            })
+            .to_string(),
+        )
+    };
+    for (body, attachment, rule, field) in [
+        (marker.as_str(), None, "aws-access-key", "body"),
+        ("retired org phrase", None, "org-language", "body"),
+        ("retired project phrase", None, "project-language", "body"),
+        ("retired local phrase", None, "workspace-language", "body"),
+        (
+            "Synthetic report",
+            Some(attach),
+            "aws-access-key",
+            "attachment",
+        ),
+    ] {
+        let output = run_send(body, attachment);
+        let response: Value = serde_json::from_slice(&output.stdout).expect("response JSON");
+        assert_eq!(output.status.code(), Some(2), "{response} {output:?}");
+        assert_eq!(response["error"]["code"], "content_policy_rejected");
+        assert_eq!(response["error"]["details"]["rule_id"], rule);
+        assert_eq!(response["error"]["details"]["location"]["field"], field);
+        assert!(
+            !output
+                .stdout
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+        );
+        assert!(
+            !output
+                .stderr
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+        );
+    }
+
+    let journal = rusqlite::Connection::open(home.home.path().join("journal.sqlite")).unwrap();
+    let pending: i64 = journal
+        .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+    let server_counts: (i64, i64) = server
+        .open_db()
+        .query_row(
+            "SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM uploads)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(server_counts, (0, 0));
+    fn assert_absent(dir: &Path, fixture: &[u8]) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                assert_absent(&entry.path(), fixture);
+            } else if kind.is_file() {
+                let bytes = fs::read(entry.path()).unwrap();
+                assert!(!bytes.windows(fixture.len()).any(|window| window == fixture));
+            }
+        }
+    }
+    assert_absent(home.home.path(), marker.as_bytes());
+    let (_, logs) = server.stop_gracefully();
+    assert!(!logs.contains(&marker));
 }

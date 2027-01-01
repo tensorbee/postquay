@@ -148,8 +148,6 @@ fn build_release(
             expires_at,
             "--local-schema-min",
             "1",
-            "--local-schema-max",
-            "32",
             "--protocol-major",
             "1",
         ])

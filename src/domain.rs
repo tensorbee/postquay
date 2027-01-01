@@ -45,6 +45,9 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "resolve",
     "receipt",
     "wait",
+    "ack",
+    "job",
+    "topic",
     "memory",
     "review",
 ];
@@ -68,6 +71,16 @@ pub struct ErrorBody {
 pub(crate) const REVIEW_PASS_FULL_DESCRIPTION: &str = "This pass already has sixteen findings. Review the carried findings before asking the requester to open another pass.";
 
 const SERVER_ERRORS: &[(&str, bool, &str)] = &[
+    (
+        "content_policy_invalid",
+        false,
+        "The content policy contains an invalid rule or exceeds its limits.",
+    ),
+    (
+        "content_policy_rejected",
+        false,
+        "This content was refused by the pre-send policy.",
+    ),
     ("review_pass_full", false, REVIEW_PASS_FULL_DESCRIPTION),
     ("invite_expired", false, "The invitation expired."),
     (
@@ -112,6 +125,31 @@ const SERVER_ERRORS: &[(&str, bool, &str)] = &[
     ),
     ("invite_not_found", false, "The invitation was not found."),
     ("not_found", false, "The requested resource was not found."),
+    (
+        "project_exists",
+        false,
+        "A fleet project already uses that name.",
+    ),
+    (
+        "role_held",
+        false,
+        "The role lease belongs to another device.",
+    ),
+    (
+        "lease_revoked",
+        false,
+        "The role lease is no longer valid on this device.",
+    ),
+    (
+        "coordinator_superseded",
+        false,
+        "The coordinator revision or lease has changed.",
+    ),
+    (
+        "lock_held",
+        false,
+        "An existing project lock still excludes this key.",
+    ),
     (
         "invalid_token",
         false,
@@ -1560,6 +1598,8 @@ impl ErrorBody {
 pub fn exit_code_for(code: &str) -> u8 {
     match code {
         "service_unavailable"
+        | "server_unreachable"
+        | "content_policy_unavailable"
         | "service_busy"
         | "channel_stopped"
         | "binding_disabled"
@@ -1632,7 +1672,12 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "send_held"
         | "upload_offset_mismatch"
         | "server_regression" => 6,
-        "claim_held"
+        "lease_revoked" => 13,
+        "role_held"
+        | "coordinator_superseded"
+        | "lock_held"
+        | "project_exists"
+        | "claim_held"
         | "lease_superseded"
         | "lease_expired"
         | "effect_uncertain"
@@ -1650,7 +1695,7 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "lifecycle_conflict"
         | "trim_in_progress"
         | "coordinator_vacant" => 6,
-        "confirmation_required" => 2,
+        "confirmation_required" | "content_policy_rejected" | "content_policy_invalid" => 2,
         "purge_blocked" => 2,
         "retention_blocked" | "thread_retired" | "job_not_cancellable" | "preview_too_large" => 2,
         "uncertain_outcome" => 7,

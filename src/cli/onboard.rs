@@ -4,7 +4,7 @@
 //! on day one. Every question has a suggested answer that Enter accepts, and
 //! `--yes` accepts all of them. Without a terminal they never wait for input.
 
-use super::*;
+use super::{antigravity_acp, workspace_setup, *};
 use crate::names::is_valid_short_name;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ pub(super) struct HereOptions {
     yes: bool,
     /// `profile` was connected just now, and nobody asked to move this folder.
     just_connected: bool,
+    project_role: Option<(String, String)>,
+    harness: Option<String>,
 }
 
 pub(super) struct WebOptions {
@@ -72,7 +74,11 @@ pub(super) fn route_connect(args: &[String]) -> Route {
 }
 
 pub(super) fn route_here(args: &[String]) -> Route {
-    match parse_command_args(args, &["profile", "channel", "agent"], &["local", "yes"]) {
+    match parse_command_args(
+        args,
+        &["profile", "channel", "agent", "project", "role", "harness"],
+        &["local", "yes"],
+    ) {
         // A channel on this computer only belongs to no server.
         Ok((_, values, switches))
             if switches.contains("local") && values.contains_key("profile") =>
@@ -80,13 +86,37 @@ pub(super) fn route_here(args: &[String]) -> Route {
             Route::Failure(ErrorBody::invalid_request())
         }
         Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+            let project_role = match (values.remove("project"), values.remove("role")) {
+                (None, None) => None,
+                (Some(project), Some(role))
+                    if is_valid_short_name(&project) && is_valid_short_name(&role) =>
+                {
+                    Some((project, role))
+                }
+                _ => return Route::Failure(ErrorBody::invalid_request()),
+            };
+            let harness = values
+                .remove("harness")
+                .or_else(|| project_role.as_ref().map(|_| "auto".to_owned()));
+            if harness
+                .as_deref()
+                .is_some_and(|host| !workspace_setup::valid_harness(host))
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
             Route::Here(HereOptions {
                 profile: values.remove("profile"),
-                channel: values.remove("channel"),
-                agent: values.remove("agent"),
+                channel: values
+                    .remove("channel")
+                    .or_else(|| project_role.as_ref().map(|(project, _)| project.clone())),
+                agent: values
+                    .remove("agent")
+                    .or_else(|| project_role.as_ref().map(|(_, role)| role.clone())),
                 local: switches.contains("local"),
                 yes: switches.contains("yes"),
                 just_connected: false,
+                project_role,
+                harness,
             })
         }
         _ => Route::Failure(ErrorBody::unsupported()),
@@ -149,7 +179,7 @@ fn ask_yes(question: &str) -> bool {
 }
 
 /// Turn a service reply into its data, or into the error to print.
-fn data(result: Result<Value, service::ServiceError>) -> Result<Value, ExitCode> {
+pub(super) fn data(result: Result<Value, service::ServiceError>) -> Result<Value, ExitCode> {
     let value = result.map_err(service_failure)?;
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(value.get("data").cloned().unwrap_or(Value::Null))
@@ -186,7 +216,7 @@ fn service_answers() -> bool {
 
 /// Make sure the local service is running, starting it in the background if
 /// needed. A person at a terminal is also offered to start it at every login.
-fn ensure_service(interactive: bool) -> Result<(), ExitCode> {
+pub(super) fn ensure_service(interactive: bool) -> Result<(), ExitCode> {
     if service_answers() {
         return Ok(());
     }
@@ -390,6 +420,8 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
             local: false,
             yes: false,
             just_connected: true,
+            project_role: None,
+            harness: None,
         }));
     }
     println!("In a project folder, run: postquay here");
@@ -508,7 +540,7 @@ fn offered_profile() -> Result<Option<String>, ExitCode> {
 /// The named server, or the only connected one. `None` means this computer was
 /// never connected, or its person signed out. One that the server disconnected
 /// is an error: carrying on without it would quietly work only on this computer.
-fn choose_profile(named: Option<String>) -> Result<Option<String>, ExitCode> {
+pub(super) fn choose_profile(named: Option<String>) -> Result<Option<String>, ExitCode> {
     let (mut connected, others): (Vec<_>, Vec<_>) = saved_profiles()?
         .into_iter()
         .filter(|profile| named.as_ref().is_none_or(|name| *name == profile.name))
@@ -604,6 +636,21 @@ fn binding_for(folder: &Path) -> Result<Option<FolderBinding>, ExitCode> {
     data(service::folder_binding(&folder.to_string_lossy())).map(|found| read_binding(&found))
 }
 
+pub(super) fn current_fleet_binding()
+-> Result<Option<(String, crate::fleet_binding::FleetBinding)>, ExitCode> {
+    let Some(binding) = binding_for(&current_folder()?)? else {
+        return Ok(None);
+    };
+    let fleet =
+        crate::fleet_binding::read(&binding.folder, &binding.binding_id).map_err(failure)?;
+    Ok(binding.profile.zip(fleet))
+}
+
+pub(super) fn current_fleet() -> Result<Option<(String, String)>, ExitCode> {
+    current_fleet_binding()
+        .map(|selection| selection.map(|(profile, fleet)| (profile, fleet.project)))
+}
+
 fn read_binding(found: &Value) -> Option<FolderBinding> {
     let binding = found.get("binding").filter(|binding| !binding.is_null())?;
     Some(FolderBinding {
@@ -631,7 +678,7 @@ fn is_home(folder: &Path) -> bool {
         })
 }
 
-fn current_folder() -> Result<PathBuf, ExitCode> {
+pub(super) fn current_folder() -> Result<PathBuf, ExitCode> {
     // The service gets the path as text. One that is not text would be sent as
     // another path, which may be another agent's folder.
     std::env::current_dir()
@@ -690,8 +737,15 @@ pub(super) fn here(options: HereOptions) -> ExitCode {
 
 fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
     let interactive = !options.yes && is_interactive();
-    ensure_service(interactive)?;
     let folder = current_folder()?;
+    let host = options
+        .harness
+        .as_deref()
+        .map(|host| workspace_setup::select(&folder, host))
+        .transpose()
+        .map_err(failure)?;
+    ensure_service(interactive)?;
+    let fleet = options.project_role.is_some();
     let folder_name = folder
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -700,7 +754,8 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
     let changes = options.channel.is_some()
         || options.agent.is_some()
         || (options.profile.is_some() && !options.just_connected)
-        || options.local;
+        || options.local
+        || host.is_some();
     let found = service::folder_binding(&folder.to_string_lossy()).map_err(service_failure)?;
     let current = if options.channel.is_some() && error_code(&found) == "ambiguous_binding" {
         // Naming one channel is how a person settles it. Any other option would
@@ -817,6 +872,53 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         profile = choose_profile(options.profile)?;
     }
 
+    if fleet && !options.local && profile.is_none() {
+        return Err(failure(ErrorBody::new(
+            "profile_not_found",
+            false,
+            "Connect this computer to a server first, or pass --local for a workspace on this device.",
+        )));
+    }
+
+    if let (Some((project, role)), Some(profile), Some(host)) =
+        (&options.project_role, profile.as_deref(), host)
+    {
+        if options.channel.as_deref() != Some(project) {
+            return Err(failure(ErrorBody::invalid_request()));
+        }
+        let agent = options.agent.as_deref().unwrap_or(role);
+        let attached = data(service::fleet(
+            profile,
+            json!({
+                "action": "attach", "project": project, "agent": agent,
+            }),
+        ))?;
+        let agent = attached["agent"]
+            .as_str()
+            .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+        let registered = data(service::fleet(
+            profile,
+            workspace_setup::fleet_registration(&folder, host, project, role),
+        ))?;
+        let epoch = registered["roles"]
+            .as_array()
+            .and_then(|roles| {
+                roles
+                    .iter()
+                    .find(|row| row["role"].as_str() == Some(role.as_str()))?
+                    .get("lease_epoch")
+            })
+            .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+        let lease = json!({"lease_epoch": epoch, "restore_epoch": registered["restore_epoch"]});
+        finish_fleet_binding(&folder, host, profile, project, role, agent, &lease)?;
+        println!(
+            "Ready to work as role {role} in project {project} with {}.",
+            host.name
+        );
+        println!("Launch locally with {}", host.launch());
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let (known_channel, known_agent) = current
         .map(|binding| (binding.channel, binding.agent))
         .unzip();
@@ -824,7 +926,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         .channel
         .or(known_channel)
         .unwrap_or_else(|| short_name(&folder_name, "general"));
-    if interactive {
+    if interactive && !fleet {
         eprintln!("Setting up {}", folder.display());
         channel = ask_name("Channel to use?", &channel)?;
     }
@@ -834,7 +936,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         .agent
         .or(known_agent)
         .unwrap_or_else(|| short_name(&folder_name, "agent"));
-    if interactive {
+    if interactive && !fleet {
         agent = ask_name("Name for the agent here?", &agent)?;
     }
 
@@ -853,7 +955,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         match error_code(&opened) {
             "channel_exists" if opened["error"]["details"]["archived"] == true => {
                 let told = archived_text(&channel, profile.as_deref());
-                if !interactive {
+                if !interactive || fleet {
                     return Err(failure(ErrorBody::new("channel_not_open", false, told)));
                 }
                 eprintln!("{told}");
@@ -879,18 +981,18 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             }
             // A channel already on this computer only needs the binding.
             "channel_exists" => break,
-            "agent_name_taken" | "agent_name_conflict" if interactive => {
+            "agent_name_taken" | "agent_name_conflict" if interactive && !fleet => {
                 eprintln!(
                     "Someone already uses that agent name in {channel}, or you have another one there."
                 );
                 agent = ask_name("Another name?", &next_name(&agent))?;
             }
-            "agent_name_taken" | "agent_name_conflict" if !tried_with_name => {
+            "agent_name_taken" | "agent_name_conflict" if !fleet && !tried_with_name => {
                 tried_with_name = true;
                 let host = short_name(&client::suggested_hostname(), "agent");
                 agent = with_suffix(&agent, &host);
             }
-            "channel_not_open" if interactive => {
+            "channel_not_open" if interactive && !fleet => {
                 eprintln!("{channel} is private or archived.");
                 channel = ask_name("Another channel?", &next_name(&channel))?;
             }
@@ -919,7 +1021,23 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
     let bound = data(Ok(bound))?;
     data(service::start_folder_channel(&channel, profile.as_deref()))?;
 
-    if on_path("claude")
+    if let Some(host) = host {
+        let binding = bound["binding_id"]
+            .as_str()
+            .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+        let project_role = options
+            .project_role
+            .as_ref()
+            .map(|(project, role)| (project.as_str(), role.as_str()));
+        workspace_setup::install(&folder, host, binding, project_role, None).map_err(failure)?;
+        println!(
+            "Installed the {} skill and local MCP configuration.",
+            host.name
+        );
+        if let Some((project, role)) = project_role {
+            println!("Recorded project {project} and role {role} in this workspace.");
+        }
+    } else if on_path("claude")
         && (options.yes || (interactive && ask_yes("Found Claude Code. Teach it to use Postquay?")))
         && let Err(error) = crate::skills::run(
             crate::skills::Action::Install,
@@ -937,8 +1055,39 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
     if profile.is_none() {
         println!("The channel is only on this computer.");
     }
-    println!("Start your agent with: postquay run claude");
+    let launch = host.map_or_else(
+        || "postquay run claude".to_owned(),
+        workspace_setup::Harness::launch,
+    );
+    if host.is_some_and(|host| host.name == "antigravity") {
+        println!("Use this command in your ACP client: {launch}");
+    } else {
+        println!("Start your agent with: {launch}");
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn finish_fleet_binding(
+    folder: &Path,
+    host: workspace_setup::Harness,
+    profile: &str,
+    project: &str,
+    role: &str,
+    agent: &str,
+    lease: &Value,
+) -> Result<(), ExitCode> {
+    let bound = data(service::set_folder(
+        &folder.to_string_lossy(),
+        project,
+        agent,
+        Some(profile),
+    ))?;
+    data(service::start_folder_channel(project, Some(profile)))?;
+    let binding = bound["binding_id"]
+        .as_str()
+        .ok_or_else(|| failure(ErrorBody::invalid_payload()))?;
+    workspace_setup::install(folder, host, binding, Some((project, role)), Some(lease))
+        .map_err(failure)
 }
 
 /// Another folder the agent works in, unless that folder is gone or was moved.
@@ -973,7 +1122,7 @@ fn ask_name(question: &str, suggestion: &str) -> Result<String, ExitCode> {
     }
 }
 
-fn on_path(program: &str) -> bool {
+pub(super) fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|folder| {
             folder.join(program).is_file() || folder.join(format!("{program}.exe")).is_file()
@@ -991,16 +1140,33 @@ pub(super) fn run_agent(program: String, args: Vec<String>) -> ExitCode {
         return code;
     }
     match binding_for(&folder) {
-        Ok(Some(binding)) => session_launch(
-            binding.binding_id,
-            session::DEFAULT_TTL_SECONDS,
-            program,
-            args,
-            false,
-            // A subfolder belongs to the same agent, and the person is in it.
-            folder.to_str(),
-            None,
-        ),
+        Ok(Some(binding)) => {
+            let (program, args) = if antigravity_acp::uses_adapter(&program, &args, &binding.folder)
+            {
+                let exe = match std::env::current_exe()
+                    .ok()
+                    .and_then(|path| path.into_os_string().into_string().ok())
+                {
+                    Some(exe) => exe,
+                    None => return failure(ErrorBody::invalid_payload()),
+                };
+                let mut forwarded = vec!["agent".to_owned(), "antigravity-acp".to_owned(), program];
+                forwarded.extend(args);
+                (exe, forwarded)
+            } else {
+                (program, args)
+            };
+            session_launch(
+                binding.binding_id,
+                session::DEFAULT_TTL_SECONDS,
+                program,
+                args,
+                false,
+                // A subfolder belongs to the same agent, and the person is in it.
+                folder.to_str(),
+                None,
+            )
+        }
         Ok(None) => failure(ErrorBody::new(
             "unknown_binding",
             false,

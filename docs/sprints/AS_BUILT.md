@@ -85,3 +85,9 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S16 · [F-081 Findings, verdicts and re-review](as-built/S16/F-081.md) · 2026-12-31
 - S16 · [F-082 Review queue and evidence export](as-built/S16/F-082.md) · 2026-12-31
 - S16 · [F-083 Local and cross-machine review pilot](as-built/S16/F-083.md) · 2026-12-31
+- S17 · [F-084 Retire TUI and Python preview with CLI and web parity](as-built/S17/F-084.md) · 2026-12-31
+- S17 · [F-085 One-command server Docker/binary setup and harness onboarding](as-built/S17/F-085.md) · 2026-12-31
+- S17 · [F-086 Multi-repo project fleets and durable role leases](as-built/S17/F-086.md) · 2026-12-31
+- S17 · [F-087 Atomic cross-machine role handover and durable coordinator failover](as-built/S17/F-087.md) · 2027-01-01
+- S17 · [F-088 Universal wake-up bridge, active job telemetry and topic routing](as-built/S17/F-088.md) · 2027-01-01
+- S17 · [F-089 Pre-send security, secret, PHI and style guardrails](as-built/S17/F-089.md) · 2027-01-01

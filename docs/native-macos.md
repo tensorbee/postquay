@@ -163,12 +163,12 @@ Confirm `service run` exits successfully with `state: "skipped"` and
 `reason: "manual_stop"`, and that the service stays stopped after login until an
 explicit `service start` clears the manual stop.
 
-### 5. Two live terminal views
+### 5. Operator inspection in two terminals
 
-Open two terminals in the disposable account and run `postquay tui` in each.
-Confirm both views read the same service, both can read a synthetic thread, one
-view can start and stop a channel while the other keeps reading, and `Q`
-detaches one view without stopping the service or the other view.
+In two terminals in the disposable account, run `postquay service inspect`.
+Confirm both read the same synthetic thread. Start and stop a channel from one
+terminal and confirm the other sees the updated state on its next inspection.
+Inspecting the service leaves it running.
 
 ### 6. Second disposable account
 

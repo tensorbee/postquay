@@ -159,7 +159,7 @@ pub fn is_web_page(address: &str) -> bool {
         || address != address.trim()
         || address
             .chars()
-            .any(|ch| ch.is_whitespace() || crate::tui::controls_the_screen(ch))
+            .any(|ch| ch.is_whitespace() || crate::terminal_text::controls_the_screen(ch))
     {
         return false;
     }

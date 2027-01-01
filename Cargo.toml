@@ -4,13 +4,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Postquay multi-channel terminal prototype"
+description = "Postquay coding-agent coordination"
 
 [dependencies]
-ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
-crossterm = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1.13"
 sha2 = "0.10"
 tar = "0.4"
 flate2 = "1"
@@ -26,6 +25,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 http-body = "1"
 http-body-util = "0.1"
 toml = "0.9"
+toml_edit = "0.25"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
@@ -58,6 +58,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_SystemServices",

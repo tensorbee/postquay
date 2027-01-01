@@ -5699,7 +5699,8 @@ mod tests {
         let bin_010 = root.join("releases/0.1.0").join(BIN_NAME);
         let bin_011 = root.join("releases/0.1.1").join(BIN_NAME);
         let script_010 = "#!/bin/sh\necho postquay 0.1.0\n";
-        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":32,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
+        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":VERSION,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
+        let script_011 = script_011.replace("VERSION", &journal::SCHEMA_VERSION.to_string());
         fs::write(&bin_010, script_010).unwrap();
         fs::write(&bin_011, script_011).unwrap();
         fs::set_permissions(&bin_010, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5739,12 +5740,12 @@ mod tests {
             current_version: "0.1.1".to_owned(),
             current_seq: 2,
             current_schema_min: 1,
-            current_schema_max: 32,
+            current_schema_max: journal::SCHEMA_VERSION,
             current_protocol_major: 1,
             previous_version: Some("0.1.0".to_owned()),
             previous_seq: 1,
             previous_schema_min: 1,
-            previous_schema_max: 32,
+            previous_schema_max: journal::SCHEMA_VERSION,
             previous_protocol_major: 1,
             previous_archive_sha256: Some(digest_010),
             trust_rotation_seq: 0,
@@ -5769,7 +5770,7 @@ mod tests {
             expires_at: "2030-01-01T00:00:00Z".to_owned(),
             key_id: "test-key".to_owned(),
             local_schema_min: 1,
-            local_schema_max: 32,
+            local_schema_max: journal::SCHEMA_VERSION,
             protocol_major: 1,
             notes: String::new(),
         };
@@ -5781,7 +5782,7 @@ mod tests {
             archive_sha256: "0".repeat(64),
             archive_size: 1,
             local_schema_min: 1,
-            local_schema_max: 32,
+            local_schema_max: journal::SCHEMA_VERSION,
             protocol_major: 1,
             snapshot_id: None,
             from_limits: None,

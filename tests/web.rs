@@ -7,7 +7,6 @@ mod support;
 
 use serde_json::{Value, json};
 #[cfg(unix)]
-use support::server::post_once;
 use support::server::{
     OrganisationSeed, TestServer, agent, config_text, get, invite, operator, post, private_tempdir,
     wait_until_ready,
@@ -1322,6 +1321,47 @@ fn web_approvals_attachments_and_setup_security_surfaces() {
     );
     assert_eq!(status, 201, "{ch}");
     let channel_id = ch["channel_id"].as_str().expect("channel_id").to_owned();
+    let channel_path = format!("/web/api/channels/{channel_id}");
+    let history = format!("{channel_path}/retention/preview");
+    let empty = sam_browser.post(
+        &history,
+        json!({"scope":"server","older_than_seconds":86400}),
+    );
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(empty.body["empty"], true);
+    assert_eq!(
+        ravi_browser
+            .post(
+                &history,
+                json!({"scope":"server","older_than_seconds":86400})
+            )
+            .status,
+        404,
+    );
+    let lifecycle = format!("{channel_path}/lifecycle");
+    let preview_path = format!("{lifecycle}/preview");
+    let open = sam_view_only.get(&lifecycle);
+    assert_eq!(open.status, 200, "{}", open.body);
+    assert_eq!(open.body["phase"], "open");
+    let read_only = sam_view_only.post(&preview_path, json!({"action":"archive"}));
+    assert_eq!(code_of(&read_only), Some("passkey_required"));
+    assert_eq!(alex_browser.get(&lifecycle).status, 404);
+    let preview = sam_browser.post(&preview_path, json!({"action":"archive"}));
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(preview.body["phase"], "open");
+    let invalid_confirmation = sam_browser.post(
+        &format!("{lifecycle}/archive"),
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "ticket_id": preview.body["ticket_id"],
+            "confirm": "CANCEL",
+        }),
+    );
+    assert_eq!(
+        code_of(&invalid_confirmation),
+        Some("confirmation_required")
+    );
+    assert_eq!(sam_browser.get(&lifecycle).body["phase"], "open");
     let agent_id = ch["agent_id"].as_str().expect("agent_id").to_owned();
     let (status, sess) = post(
         server.address,
@@ -1431,28 +1471,16 @@ fn web_approvals_attachments_and_setup_security_surfaces() {
 
     // 3. Approvals HTTP surface: trigger pending archive approval, list/read/approve,
     //    reject view-only session (403 passkey_required), uniform 404 for other member/org.
-    let (status, preview) = post(
-        server.address,
-        &format!("/v1/admin/channels/{channel_id}/preview"),
-        &json!({"action": "archive"}),
-        Some(&sam_token),
-    );
-    assert_eq!(status, 200, "{preview}");
-    let ticket = preview["ticket_id"].as_str().expect("ticket");
-    let phrase = preview["phrase"].as_str().expect("phrase");
-    let (status, pending_archive) = post_once(
-        server.address,
-        &format!("/v1/admin/channels/{channel_id}/archive"),
-        &json!({
-            "ticket_id": ticket,
-            "confirm": phrase,
-            "operation_id": uuid::Uuid::new_v4().to_string(),
-        }),
-        Some(&sam_token),
-    );
-    assert_eq!(status, 403, "{pending_archive}");
-    assert_eq!(pending_archive["error"]["code"], "approval_required");
-    let approval_id = pending_archive["approval_id"]
+    let archive_path = format!("{lifecycle}/archive");
+    let archive = json!({
+        "ticket_id": preview.body["ticket_id"],
+        "confirm": preview.body["phrase"],
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+    });
+    let pending_archive = sam_browser.post(&archive_path, archive.clone());
+    assert_eq!(pending_archive.status, 403, "{}", pending_archive.body);
+    assert_eq!(code_of(&pending_archive), Some("approval_required"));
+    let approval_id = pending_archive.body["approval_id"]
         .as_str()
         .expect("approval_id")
         .to_owned();
@@ -1507,17 +1535,9 @@ fn web_approvals_attachments_and_setup_security_surfaces() {
     );
     assert_eq!(approved.status, 200, "{}", approved.body);
     assert_eq!(approved.body["approved"], true);
-    let (status, archived) = post_once(
-        server.address,
-        &format!("/v1/admin/channels/{channel_id}/archive"),
-        &json!({
-            "ticket_id": ticket,
-            "confirm": phrase,
-            "operation_id": uuid::Uuid::new_v4().to_string(),
-        }),
-        Some(&sam_token),
-    );
-    assert_eq!(status, 200, "{archived}");
+    let archived = sam_browser.post(&archive_path, archive);
+    assert_eq!(archived.status, 200, "{}", archived.body);
+    assert_eq!(sam_browser.get(&lifecycle).body["phase"], "archived");
 
     // 4. First-run `/web/api/setup` on an unconfigured server with a terminal stderr.
     let setup_dir = private_tempdir();
@@ -1698,6 +1718,25 @@ fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser(
         Some(&author),
     );
     assert_eq!(status, 200, "{review}");
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let (shared, task) = post(
+        server.address,
+        &format!("/v1/channels/{id}/task-memory"),
+        &json!({
+            "session_id": session["session_id"],
+            "generation": 1,
+            "task_id": task_id,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "records": [{
+                "source_event_id": uuid::Uuid::new_v4().to_string(),
+                "kind": "brief",
+                "title": "Shared task fixture",
+                "text": "Verify the shared task visibility boundary",
+            }],
+        }),
+        Some(&author),
+    );
+    assert_eq!(shared, 200, "{task}");
     join(&observer, "observer");
     let path = format!("/web/api/channels/{id}");
     let reviewer = Browser::open(&server, &link_code(&server, &reviewer))
@@ -1715,6 +1754,26 @@ fn review_queue_is_visible_to_the_participants_and_respects_a_withdrawn_browser(
     let hidden = observer.get(&path);
     assert_eq!(hidden.status, 200, "{}", hidden.body);
     assert_eq!(hidden.body["reviews"], json!([]));
+    let task_path = format!("{path}/tasks?task_id={task_id}");
+    let shared = reviewer.get(&task_path);
+    assert_eq!(shared.status, 200, "{}", shared.body);
+    assert_eq!(
+        shared.body["events"][0]["record"]["title"],
+        "Shared task fixture"
+    );
+    assert_eq!(observer.get(&task_path).status, 404);
+    let detail_path = format!(
+        "{path}/reviews/{}?pass=1",
+        review["review_id"].as_str().unwrap()
+    );
+    let detail = reviewer.get(&detail_path);
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(detail.body["target"]["revision"]["head"], head);
+    assert_eq!(
+        detail.body["target"]["revision"]["scope"],
+        "Private review scope"
+    );
+    assert_eq!(observer.get(&detail_path).status, 404);
     let mut expected =
         std::collections::BTreeSet::from([review["review_id"].as_str().unwrap().to_owned()]);
     for _ in 0..17 {

@@ -128,7 +128,7 @@ fn build_release_with_key_id(
         key,
         key_id,
         expires_at,
-        "32",
+        "34",
     );
 }
 
@@ -2192,9 +2192,7 @@ fn cycle56_self_update_without_yes_recovers_pending_rollback_and_late_crash() {
     let (key, _, mirror, binary) = prepare(&directory);
     ensure_journal(&directory);
     let expires = "2099-01-01T00:00:00Z";
-    build_release_for_schema(
-        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "32",
-    );
+    build_release(&mirror, "0.1.1", 2, &binary, &key, expires);
     let root = install_root(&directory);
 
     // Upgrade cleanly to stable 0.1.1 (seq 2).

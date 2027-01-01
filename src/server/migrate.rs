@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 41;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -66,6 +66,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (35, include_str!("schema/035_revision_reviews.sql")),
     (36, include_str!("schema/036_review_purge_inventory.sql")),
     (37, include_str!("../schema_031.sql")),
+    (38, include_str!("schema/038_fleets.sql")),
+    (39, include_str!("schema/039_fleet_mobility.sql")),
+    (40, include_str!("schema/040_fleet_activity.sql")),
+    (41, include_str!("schema/041_content_policy.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -895,6 +899,90 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 41 {
+        for (table, key) in [
+            ("organisation_content_policies", "org_id"),
+            ("project_content_policies", "project_id"),
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+            for column in [key, "rules_json", "updated_at"] {
+                if !column_exists(connection, table, column)? {
+                    missing.push(format!("column {table}.{column}"));
+                }
+            }
+        }
+    }
+    if version >= 40 {
+        for table in [
+            "fleet_topics",
+            "fleet_topic_subscriptions",
+            "fleet_topic_messages",
+            "fleet_topic_deliveries",
+            "fleet_approval_observations",
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for column in [
+            "topic_acknowledged_seq",
+            "job_label",
+            "job_stage",
+            "job_progress",
+            "job_updated_at",
+        ] {
+            if !column_exists(connection, "role_leases", column)? {
+                missing.push(format!("column role_leases.{column}"));
+            }
+        }
+    }
+    if version >= 39 {
+        for table in [
+            "fleet_handovers",
+            "fleet_coordinators",
+            "fleet_deputies",
+            "fleet_coordinator_alerts",
+            "fleet_locks",
+            "fleet_lock_reclaims",
+        ] {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for column in [
+            "acknowledged_seq",
+            "mailbox_agent_id",
+            "visible_from_seq",
+            "observed_alert",
+        ] {
+            if !column_exists(connection, "role_leases", column)? {
+                missing.push(format!("column role_leases.{column}"));
+            }
+        }
+    }
+    if version >= 38 {
+        for (kind, name) in [
+            ("table", "projects"),
+            ("table", "project_memberships"),
+            ("table", "project_repositories"),
+            ("table", "project_roles"),
+            ("table", "role_leases"),
+            ("index", "fleet_projects_by_name"),
+            ("index", "channels_by_project"),
+            ("trigger", "project_from_legacy_channel"),
+            ("trigger", "channel_project_same_org"),
+            ("trigger", "delete_implicit_project_with_channel"),
+        ] {
+            if !object_exists(connection, kind, name)? {
+                missing.push(format!("{kind} {name}"));
+            }
+        }
+        if !column_exists(connection, "channels", "project_id")? {
+            missing.push("column channels.project_id".to_owned());
+        }
+    }
     if version >= 37 {
         if !column_exists(connection, "review_passes", "carried_findings_json")? {
             missing.push("column review_passes.carried_findings_json".to_owned());
@@ -1057,7 +1145,7 @@ mod tests {
             rusqlite::params![job, channel, org, account]).unwrap();
         connection.execute("INSERT INTO purge_inventory (job_id, channel_id, item_kind, item_id, size_bytes, recorded_at)
             VALUES (?1, ?2, 'file', 'original', 12, 'time')", rusqlite::params![job, channel]).unwrap();
-        assert_eq!(run(&mut connection).unwrap(), 37);
+        assert_eq!(run(&mut connection).unwrap(), SCHEMA_VERSION);
         let original: i64 = connection
             .query_row(
                 "SELECT size_bytes FROM purge_inventory WHERE job_id = ?1 AND item_id = 'original'",
@@ -1186,6 +1274,33 @@ mod tests {
         assert_eq!(visibility, "private");
         assert_eq!(history, "from_join");
         assert_eq!(state, "open");
+    }
+
+    #[test]
+    fn version_38_backfills_and_removes_implicit_projects_with_their_channels() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        for (version, sql) in &MIGRATIONS[..37] {
+            apply_one(&mut connection, *version, sql).expect("schema 37");
+        }
+        connection.execute_batch(
+            "INSERT INTO organisations VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', 'stamp');
+             INSERT INTO channels (channel_id, org_id, name, created_at)
+             VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'legacy-fleet', 'stamp');"
+        ).unwrap();
+        assert_eq!(run(&mut connection).unwrap(), SCHEMA_VERSION);
+        let backfill: (bool, String, String) = connection.query_row(
+            "SELECT c.channel_id = p.project_id, p.kind, p.name FROM channels c JOIN projects p USING (project_id)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(backfill, (true, "implicit".into(), "legacy-fleet".into()));
+        connection.execute_batch("DELETE FROM channels").unwrap();
+        let remaining: i64 = connection
+            .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[test]

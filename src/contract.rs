@@ -142,6 +142,24 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+const FLEET_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "ack",
+        actions: &["wait"],
+        remote_only: true,
+    },
+    CommandSpec {
+        name: "job",
+        actions: &["wait"],
+        remote_only: true,
+    },
+    CommandSpec {
+        name: "topic",
+        actions: &["wait"],
+        remote_only: true,
+    },
+];
+
 /// A channel is remote when the binding resolves a profile and a server
 /// channel. A local channel has neither, so it never advertises a claim, an
 /// effect, coordination or a handover.
@@ -154,6 +172,7 @@ pub fn commands(context: &Context, grant: &Grant) -> Vec<&'static str> {
     let remote = is_remote(context);
     COMMANDS
         .iter()
+        .chain(grant.fleet.iter().flat_map(|_| FLEET_COMMANDS))
         .filter(|spec| !spec.remote_only || remote)
         .filter(|spec| spec.actions.iter().all(|action| grant.allows(action)))
         .map(|spec| spec.name)
@@ -164,7 +183,7 @@ pub fn commands(context: &Context, grant: &Grant) -> Vec<&'static str> {
 /// local channel.
 pub fn features(context: &Context, grant: &Grant) -> Value {
     let remote = is_remote(context);
-    json!({
+    let mut features = json!({
         "attachments": grant.allows("attachment"),
         "claims": remote
             && grant.allows("claim")
@@ -180,7 +199,15 @@ pub fn features(context: &Context, grant: &Grant) -> Value {
         // F-054: the real attachment block is filled in by the service; every
         // other channel keeps the disabled default.
         "legacy": {"enabled": false},
-    })
+    });
+    if let Some(fleet) = &grant.fleet {
+        features["fleet"] = json!({
+            "project": fleet.project, "role": fleet.role, "lease_epoch": fleet.epoch,
+            "heartbeat_default_seconds": DEFAULT_FLEET_HEARTBEAT_SECONDS,
+            "heartbeat_max_seconds": MAX_FLEET_HEARTBEAT_SECONDS,
+        });
+    }
+    features
 }
 
 /// The limits a host must respect before calling a mutating verb.
@@ -284,7 +311,9 @@ pub const TRANSITION_APPLY_FIELDS: &[&str] = &[
 ];
 
 pub const INBOX_FIELDS: &[&str] = &["open", "limit", "cursor"];
-pub const WAIT_FIELDS: &[&str] = &["timeout_seconds", "after_seq"];
+pub const WAIT_FIELDS: &[&str] = &["timeout_seconds", "after_seq", "heartbeat_seconds"];
+pub const DEFAULT_FLEET_HEARTBEAT_SECONDS: u64 = 30;
+pub const MAX_FLEET_HEARTBEAT_SECONDS: u64 = 120;
 
 /// The documented stdin fields for one CLI verb, or `None` when the verb takes
 /// no body.

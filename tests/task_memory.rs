@@ -72,7 +72,11 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     db.busy_timeout(std::time::Duration::from_secs(5))
         .expect("busy timeout");
     remove_claim_recovery_schema(&db);
-    db.execute_batch("DROP TABLE review_receipts;
+    db.execute_batch("DROP TRIGGER content_policy_sign_in_changed;
+                 DROP TABLE channel_content_policy_snapshots;
+                 DROP TRIGGER fleet_snapshot_sign_in_changed;
+                 DROP TABLE fleet_snapshots;
+                 DROP TABLE review_receipts;
                  DROP TABLE review_events;
                  DROP TABLE review_findings;
                  DROP TABLE review_passes;
@@ -84,7 +88,7 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 32);
+    assert_eq!(version, 34);
 
     let create = json!({
         "operation_id": Uuid::new_v4().to_string(),
@@ -170,7 +174,11 @@ fn task_memory_survives_migration_and_kill_and_stays_in_its_project() {
         let conn = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
         remove_claim_recovery_schema(&conn);
         conn.execute_batch(
-            "DROP TABLE review_receipts;
+            "DROP TRIGGER content_policy_sign_in_changed;
+                 DROP TABLE channel_content_policy_snapshots;
+                 DROP TRIGGER fleet_snapshot_sign_in_changed;
+                 DROP TABLE fleet_snapshots;
+                 DROP TABLE review_receipts;
                  DROP TABLE review_events;
                  DROP TABLE review_findings;
                  DROP TABLE review_passes;
@@ -543,12 +551,9 @@ fn local_task_removal_and_personal_preferences_have_scoped_snapshots() {
         2
     );
     assert_eq!(remove_pref(id, 1)["error"]["code"], "stale_revision");
-    let read = preference("personal_preferences_list", json!({}));
-    assert_eq!(
-        read["data"]["preferences"][0]["value"],
-        "Redaction Edited Fixture"
-    );
-    assert_eq!(read["data"]["preferences"][0]["pinned"], true);
+    let read = ok(agent::run(home, &["preferences", "list", "--json"]));
+    assert_eq!(read["preferences"][0]["value"], "Redaction Edited Fixture");
+    assert_eq!(read["preferences"][0]["pinned"], true);
     let payload = ok(agent::session_run_in(home, &root, &binding, &resume)).to_string();
     assert!(!payload.contains("Redaction Edited Fixture"));
 
@@ -1307,6 +1312,19 @@ exec "$1" agent review verdict --stdin --json"#,
         rows.iter()
             .any(|row| row["review_id"] == missing["review_id"] && row["status"] == "blocked")
     );
+    let operator_queue = ok(agent::run_in(
+        home,
+        &reviewer_root,
+        &["review", "list", "--json"],
+    ));
+    assert_eq!(operator_queue["reviews"], queue["reviews"]);
+    let first_pass = ok(agent::run_in(
+        home,
+        &reviewer_root,
+        &["review", "show", "--id", id, "--pass", "1", "--json"],
+    ));
+    assert_eq!(first_pass["target"]["revision"]["head"], head);
+    assert_eq!(first_pass["status"], "changes_requested");
     let export = agent::run_in(
         home,
         &reviewer_root,
@@ -1358,4 +1376,60 @@ fn a_stop_with_an_unanswered_launcher_reports_a_failed_checkpoint() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("memory append"));
         }
     }
+}
+
+#[test]
+fn operator_cli_creates_resumes_and_removes_a_task_in_its_bound_folder() {
+    let state = private_state();
+    let home = state.path();
+    let _daemon = agent::start(home);
+    agent::wait_ready(home);
+    let (root, binding) = project(home, "cli-tasks");
+    let (other, _) = project(home, "cli-unrelated");
+    let read = |args: &[&str]| agent::run_in(home, &root, args);
+    let write = |verb: &str, input: Value| {
+        agent::run_stdin(
+            home,
+            &root,
+            &["task", verb, "--stdin", "--json"],
+            input.to_string().as_bytes(),
+        )
+    };
+    let create = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "title": "Operator task fixture",
+        "goal": "Verify task recovery from the CLI",
+    });
+    let created = ok(write("create", create.clone()));
+    assert_eq!(ok(write("create", create))["task_id"], created["task_id"]);
+    let id = created["task_id"].as_str().expect("task ID");
+    assert_eq!(ok(read(&["task", "list"]))["tasks"][0]["task_id"], id);
+    let resume = ["task", "resume", "--id", id, "--json"];
+    assert_eq!(ok(read(&resume))["brief"]["title"], "Operator task fixture");
+    error(agent::run_in(home, &other, &resume), "not_found");
+    error(
+        agent::session_run_in(home, &root, &binding, &resume),
+        "operator_forbidden",
+    );
+    error(read(&["task", "remove-preview", "--id", id]), "task_active");
+    let archived = ok(write(
+        "archive",
+        json!({"task_id": id, "archived": true, "archive_revision": 0}),
+    ));
+    let preview = ok(read(&["task", "remove-preview", "--id", id]));
+    assert_eq!(preview["archive_revision"], archived["archive_revision"]);
+    let remove = |confirmation| {
+        write(
+            "remove",
+            json!({
+                "task_id": id,
+                "archive_revision": preview["archive_revision"],
+                "confirmation": confirmation,
+            }),
+        )
+    };
+    assert!(!remove("CANCEL").status.success());
+    assert_eq!(ok(read(&resume))["task_id"], id);
+    assert_eq!(ok(remove("REMOVE"))["task_id"], id);
+    error(read(&resume), "task_removed");
 }

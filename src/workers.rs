@@ -132,6 +132,8 @@ pub enum WorkerRequest {
         channel_id: String,
     },
     WebLink,
+    Fleet(Value),
+    ContentPolicy(Value),
     RenameAgent {
         channel_id: String,
         agent_id: String,
@@ -372,6 +374,9 @@ pub enum WorkerRequest {
         agent_id: String,
         upload_id: String,
         offset: u64,
+        manifest_index: u32,
+        name: String,
+        size_bytes: u64,
         bytes: Vec<u8>,
     },
     /// Repair a lost chunk response by reading the durable server offset.
@@ -736,6 +741,8 @@ pub enum WorkerOutcome {
     Reconciled(ReconcileOutcome),
     Roster(Value),
     WebLink(String),
+    Fleet(Value),
+    ContentPolicy(Value),
     Renamed(Value),
     Assigned(Value),
     DevicePatched(Value),
@@ -878,6 +885,7 @@ pub enum WorkerOutcome {
 /// subject, path or token.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ErrorDetails {
+    pub violation: Option<crate::content_guard::Violation>,
     pub reason: Option<String>,
     pub earliest_purge_at: Option<String>,
     pub phase: Option<String>,
@@ -2025,6 +2033,36 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::ContentPolicy(body) => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.content_policy(&identity.origin, token, &body)
+            }) {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::ContentPolicy(value),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::Fleet(body) => match remote_body(cache, identity, store, remote, |token| {
+            remote.fleet(&identity.origin, token, &body)
+        }) {
+            Ok(value) if body["action"] == "attach" => match parse_membership(&value) {
+                Ok(membership) => WorkerReport {
+                    outcome: WorkerOutcome::Joined(membership),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            },
+            Ok(value) => WorkerReport {
+                outcome: WorkerOutcome::Fleet(value),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::WebLink => match remote_body(cache, identity, store, remote, |token| {
             remote.web_link(&identity.origin, token)
         }) {
@@ -3107,26 +3145,42 @@ fn run_job(
             agent_id,
             upload_id,
             offset,
+            manifest_index,
+            name,
+            size_bytes,
             bytes,
-        } => match upload_chunk(
-            cache,
-            sessions,
-            identity,
-            store,
-            remote,
-            &channel_id,
-            &agent_id,
-            &upload_id,
-            offset,
-            &bytes,
-        ) {
-            Ok(offset) => WorkerReport {
-                outcome: WorkerOutcome::ChunkAccepted { upload_id, offset },
-                status: WorkerStatus::Connected,
-                last_sync: Some(now_text()),
-            },
-            Err(failure) => WorkerReport::failed(failure),
-        },
+        } => {
+            let result = (|| {
+                if crate::content_guard::text_name(&name)
+                    || (offset == 0 && crate::content_guard::looks_text(&bytes))
+                {
+                    let policy = fetch_content_policy(cache, identity, store, remote, &channel_id)?;
+                    policy
+                        .attachment_chunk(&name, &bytes, manifest_index, offset, size_bytes)
+                        .map_err(content_refusal)?;
+                }
+                upload_chunk(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &channel_id,
+                    &agent_id,
+                    &upload_id,
+                    offset,
+                    &bytes,
+                )
+            })();
+            match result {
+                Ok(offset) => WorkerReport {
+                    outcome: WorkerOutcome::ChunkAccepted { upload_id, offset },
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::UploadStatus {
             channel_id,
             agent_id,
@@ -3645,6 +3699,13 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                     .map(str::to_owned)
             };
             let details = ErrorDetails {
+                violation: (other == "content_policy_rejected")
+                    .then(|| {
+                        error?
+                            .get("details")
+                            .and_then(crate::content_guard::Violation::from_reply)
+                    })
+                    .flatten(),
                 reason: field("reason"),
                 earliest_purge_at: field("earliest_purge_at"),
                 phase: field("phase"),
@@ -3751,14 +3812,18 @@ fn join(
     if response.status != 200 {
         return Err(remote_failure(&response));
     }
+    parse_membership(&response.body)
+}
+
+fn parse_membership(body: &Value) -> Result<RemoteMembership, WorkerFailure> {
     Ok(RemoteMembership {
-        channel_id: body_string(&response.body, "channel_id")?,
-        name: body_string(&response.body, "name")?,
-        agent_id: body_string(&response.body, "agent_id")?,
-        agent_name: body_string(&response.body, "agent")?,
-        generation: body_i64(&response.body, "generation").unwrap_or(1),
-        visible_from_seq: body_i64(&response.body, "visible_from_seq").unwrap_or(1),
-        history_policy: optional_string(&response.body, "history_policy"),
+        channel_id: body_string(body, "channel_id")?,
+        name: body_string(body, "name")?,
+        agent_id: body_string(body, "agent_id")?,
+        agent_name: body_string(body, "agent")?,
+        generation: body_i64(body, "generation").unwrap_or(1),
+        visible_from_seq: body_i64(body, "visible_from_seq").unwrap_or(1),
+        history_policy: optional_string(body, "history_policy"),
     })
 }
 
@@ -4694,6 +4759,40 @@ enum PublishAttempt {
     Ambiguous,
 }
 
+fn fetch_content_policy(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<crate::content_guard::Policy, WorkerFailure> {
+    remote_body(cache, identity, store, remote, |token| {
+        remote.content_policy(
+            &identity.origin,
+            token,
+            &serde_json::json!({
+                "action": "get", "channel_id": channel_id,
+            }),
+        )
+    })
+    .and_then(|policy| {
+        serde_json::from_value::<crate::content_guard::ScopedRules>(policy)
+            .map_err(|_| WorkerFailure::InvalidResponse)?
+            .compile()
+            .map_err(|_| WorkerFailure::InvalidResponse)
+    })
+}
+
+fn content_refusal(violation: crate::content_guard::Violation) -> WorkerFailure {
+    WorkerFailure::Remote(Refusal {
+        code: "content_policy_rejected".into(),
+        details: Some(Box::new(ErrorDetails {
+            violation: Some(violation),
+            ..ErrorDetails::default()
+        })),
+    })
+}
+
 fn attempt_publish(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
@@ -4702,6 +4801,20 @@ fn attempt_publish(
     channel_id: &str,
     body: &Value,
 ) -> PublishAttempt {
+    let policy = match fetch_content_policy(cache, identity, store, remote, channel_id) {
+        Ok(policy) => policy,
+        Err(error) => return PublishAttempt::Refused(error),
+    };
+    for (name, field) in [
+        ("subject", crate::content_guard::Field::Subject),
+        ("body", crate::content_guard::Field::Body),
+    ] {
+        if let Some(text) = body[name].as_str()
+            && let Err(violation) = policy.scan(field, text, None)
+        {
+            return PublishAttempt::Refused(content_refusal(violation));
+        }
+    }
     match call_with_token(cache, identity, store, remote, |token| {
         remote.publish_message(&identity.origin, token, channel_id, body)
     }) {

@@ -461,7 +461,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(37));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(41));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(true));
@@ -563,7 +563,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(37));
+    assert_eq!(report["schema_version"].as_i64(), Some(41));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -779,7 +779,30 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = support::server::open_db(&database);
         connection
             .execute_batch(
-                "DROP TABLE review_receipts;
+                "DROP TABLE project_content_policies;
+                 DROP TABLE organisation_content_policies;
+                 DROP TABLE fleet_approval_observations;
+                 DROP TABLE fleet_topic_deliveries;
+                 DROP TABLE fleet_topic_messages;
+                 DROP TABLE fleet_topic_subscriptions;
+                 DROP TABLE fleet_topics;
+                 DROP TABLE fleet_lock_reclaims;
+                 DROP TABLE fleet_locks;
+                 DROP TABLE fleet_coordinator_alerts;
+                 DROP TABLE fleet_deputies;
+                 DROP TABLE fleet_coordinators;
+                 DROP TABLE fleet_handovers;
+                 DROP TRIGGER delete_implicit_project_with_channel;
+                 DROP TRIGGER channel_project_same_org;
+                 DROP TRIGGER project_from_legacy_channel;
+                 DROP INDEX channels_by_project;
+                 ALTER TABLE channels DROP COLUMN project_id;
+                 DROP TABLE role_leases;
+                 DROP TABLE project_roles;
+                 DROP TABLE project_repositories;
+                 DROP TABLE project_memberships;
+                 DROP TABLE projects;
+                 DROP TABLE review_receipts;
                  DROP TABLE review_events;
                  DROP TABLE review_findings;
                  DROP TABLE review_passes;
@@ -920,7 +943,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        37,
+        41,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -1163,7 +1186,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(37)
+        Some(41)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);
@@ -1634,4 +1657,177 @@ fn restored_shared_task_retirement_blocks_old_content_and_replay() {
         )
         .expect("retired record envelope");
     assert_eq!(payload, "{}");
+}
+
+#[test]
+fn fleet_role_race_and_restore_preserve_the_winning_lease() {
+    let (server, config) = start();
+    let admin = access(&exchange(&server, "subject-a", "home-a"));
+    let other_session = exchange(&server, "subject-b", "home-b");
+    let other = access(&other_session);
+    let endpoint = "/v1/projects/fleet";
+    let (status, created) = post(
+        server.address,
+        endpoint,
+        &json!({
+            "action": "create", "project": "fixture-fleet", "agent": "operator",
+        }),
+        Some(&admin),
+    );
+    assert_eq!(status, 200, "{created}");
+    let channel = created["default_channel"]["channel_id"].as_str().unwrap();
+    let (status, hidden) = post(
+        server.address,
+        &format!("/v1/channels/{channel}/join"),
+        &json!({"agent_name": "guest"}),
+        Some(&other),
+    );
+    assert_eq!(status, 404, "{hidden}");
+    let (status, view) = post(
+        server.address,
+        endpoint,
+        &json!({
+            "action": "grant", "project": "fixture-fleet", "member_account": account(&other_session),
+        }),
+        Some(&admin),
+    );
+    assert_eq!(status, 200, "{view}");
+    let address = server.address;
+    let arrivals = std::sync::Barrier::new(2);
+    let resume = "codex resume session-fixture  --  keep-spaces";
+    let register = |token: &str| {
+        arrivals.wait();
+        post(
+            address,
+            endpoint,
+            &json!({
+                "action": "register", "project": "fixture-fleet", "role": "build",
+                "repo": "acme-tools", "harness": "codex", "worktree_path": "/test/worktree",
+                "branch": "feature/synthetic", "resume_command": resume,
+            }),
+            Some(token),
+        )
+    };
+    let ((a, view_a), (b, view_b)) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| register(&admin));
+        let second = scope.spawn(|| register(&other));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let (winner, loser, machine) = match (a, b) {
+        (200, 409) => (view_a, view_b, "home-a"),
+        (409, 200) => (view_b, view_a, "home-b"),
+        _ => panic!("unexpected results {a} {view_a}; {b} {view_b}"),
+    };
+    assert_eq!(loser["error"]["code"], "role_held");
+    assert_eq!(winner["roles"][0]["machine_name"], machine);
+    assert_eq!(winner["roles"][0]["lease_epoch"], 1);
+    assert_eq!(winner["roles"][0]["resume_command"], resume);
+
+    let backup_dir = private_tempdir();
+    let set = created_set(&backup_create(&config, backup_dir.path(), &[]));
+    let deletions = backup_dir.path().join("deletions.jsonl");
+    assert!(backup_deletions(&config, &deletions).status.success());
+    let (directory, restored_config, _) = replacement_host();
+    let restored = backup_restore(
+        &restored_config,
+        &set,
+        &["--deletions", deletions.to_str().unwrap()],
+    );
+    assert_eq!(restored_report(&restored)["schema_version"], 41);
+    let restored_server = TestServer::start(&restored_config, directory);
+    wait_until_ready(restored_server.address);
+    let token = access(&exchange(&restored_server, "subject-a", "restore-operator"));
+    let (status, restored) = post(
+        restored_server.address,
+        endpoint,
+        &json!({"action": "view", "project": "fixture-fleet"}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["project_id"], winner["project_id"]);
+    assert_eq!(restored["roles"], winner["roles"]);
+}
+
+#[test]
+fn fleet_standby_requires_grace_rank_and_no_active_build() {
+    let (server, _) = start();
+    let admin = access(&exchange(&server, "subject-a", "coordinator"));
+    let deputy = access(&exchange(&server, "subject-a", "deputy"));
+    let standby = access(&exchange(&server, "subject-a", "standby"));
+    let fleet =
+        |token: &str, body: Value| post(server.address, "/v1/projects/fleet", &body, Some(token));
+    let action = |token: &str, operation: Value| {
+        fleet(
+            token,
+            json!({"action": "mobility", "project": "standby-fleet", "operation": operation}),
+        )
+    };
+    let (status, view) = fleet(
+        &admin,
+        json!({"action": "create", "project": "standby-fleet", "agent": "operator"}),
+    );
+    assert_eq!(status, 200, "{view}");
+    let restore_epoch = view["restore_epoch"].clone();
+    for (token, role) in [(&admin, "infra"), (&deputy, "build"), (&standby, "docs")] {
+        let (status, view) = fleet(
+            token,
+            json!({
+                "action": "register", "project": "standby-fleet", "role": role,
+                "repo": role, "harness": "codex", "worktree_path": format!("/fixture/{role}"),
+                "resume_command": "postquay run codex",
+            }),
+        );
+        assert_eq!(status, 200, "{view}");
+    }
+    let (status, view) = action(
+        &admin,
+        json!({
+            "kind": "configure", "role": "infra", "deputies": ["build", "docs"], "standby": true,
+            "standby_grace_seconds": 120,
+        }),
+    );
+    assert_eq!(status, 200, "{view}");
+    let db = server.open_db();
+    db.execute("UPDATE role_leases SET last_heartbeat_utc = '2020-01-01T00:00:00Z' WHERE role_name = 'infra'", []).unwrap();
+    let (status, view) = fleet(
+        &deputy,
+        json!({"action": "view", "project": "standby-fleet"}),
+    );
+    assert_eq!(status, 200, "{view}");
+    let revision = view["coordinator"]["coordinator_revision"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(revision, 2);
+    let claim = |token: &str, role: &str| {
+        action(
+            token,
+            json!({
+                "kind": "standby", "expected_revision": revision,
+                "fence": {"role": role, "lease_epoch": 1, "restore_epoch": restore_epoch},
+            }),
+        )
+    };
+    assert_eq!(claim(&deputy, "build").0, 403);
+    db.execute(
+        "UPDATE fleet_coordinators SET offline_since = '2020-01-01T00:00:00Z'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE role_leases SET active_job_summary = 'synthetic build' WHERE role_name = 'build'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(claim(&deputy, "build").0, 403);
+    db.execute(
+        "UPDATE role_leases SET active_job_summary = NULL WHERE role_name = 'build'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(claim(&standby, "docs").0, 403);
+    let (status, promoted) = claim(&deputy, "build");
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(promoted["coordinator_revision"], 3);
+    assert_eq!(promoted["role"], "build");
+    assert_eq!(claim(&standby, "docs").0, 409);
 }

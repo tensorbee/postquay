@@ -184,11 +184,6 @@ pub async fn upload_chunk(
     {
         return AuthError::UploadSizeMismatch.into_response();
     }
-    if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
-        tracing::error!(error = %error, "attachment directory could not be prepared");
-        return AuthError::Internal.into_response();
-    }
-
     let guard = state.upload_locks().lock(&upload_id).await;
 
     // Re-read under the lock: another request may have advanced the offset or
@@ -206,6 +201,53 @@ pub async fn upload_chunk(
         && status.offset.saturating_add(length) > status.size_bytes
     {
         return AuthError::UploadSizeMismatch.into_response();
+    }
+
+    let mut body = request.into_body();
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return AuthError::InvalidPayload.into_response();
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let end = bytes.len().saturating_add(data.len());
+        if end > uploads::MAX_CHUNK_BYTES {
+            return AuthError::RequestTooLarge.into_response();
+        }
+        if status.offset.saturating_add(end as u64) > status.size_bytes {
+            return AuthError::UploadSizeMismatch.into_response();
+        }
+        bytes.extend_from_slice(&data);
+    }
+    let written = bytes.len() as u64;
+    if written == 0 {
+        return AuthError::InvalidPayload.into_response();
+    }
+    let channel = status.channel_id.clone();
+    let org = context.org.org_id.clone();
+    let policy = match runtime
+        .read(move |connection| {
+            crate::server::content_policy::channel_policy(connection, &org, &channel)
+        })
+        .await
+    {
+        Ok(policy) => policy,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(violation) = policy.attachment_chunk(
+        &status.name,
+        &bytes,
+        status.manifest_index,
+        offset,
+        status.size_bytes,
+    ) {
+        return AuthError::from(violation).into_response();
+    }
+    if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
+        tracing::error!(error = %error, "attachment directory could not be prepared");
+        return AuthError::Internal.into_response();
     }
 
     let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
@@ -233,45 +275,10 @@ pub async fn upload_chunk(
         return AuthError::Internal.into_response();
     }
 
-    let mut body = request.into_body();
-    let mut written = 0u64;
-    let mut too_large = false;
-    let mut size_mismatch = false;
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else {
-            let _ = file.set_len(status.offset).await;
-            return AuthError::InvalidPayload.into_response();
-        };
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        written = written.saturating_add(data.len() as u64);
-        if written > uploads::MAX_CHUNK_BYTES as u64 {
-            too_large = true;
-            break;
-        }
-        // Never write past `status.size_bytes`, so a cancelled/oversized chunk
-        // can never corrupt the stage file past the declared length (3SM38-02).
-        if status.offset.saturating_add(written) > status.size_bytes {
-            size_mismatch = true;
-            break;
-        }
-        if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
-            tracing::error!(error = %error, "upload stage could not be written");
-            let _ = file.set_len(status.offset).await;
-            return AuthError::Internal.into_response();
-        }
-    }
-    if too_large {
+    if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await {
+        tracing::error!(error = %error, "upload stage could not be written");
         let _ = file.set_len(status.offset).await;
-        return AuthError::RequestTooLarge.into_response();
-    }
-    if size_mismatch {
-        let _ = file.set_len(status.offset).await;
-        return AuthError::UploadSizeMismatch.into_response();
-    }
-    if written == 0 {
-        return AuthError::InvalidPayload.into_response();
+        return AuthError::Internal.into_response();
     }
     if let Err(error) = finish_writes(&mut file).await {
         tracing::error!(error = %error, "upload stage could not be synced");
@@ -1161,6 +1168,8 @@ mod tests {
             upload_id: uuid::Uuid::new_v4().to_string(),
             channel_id: uuid::Uuid::new_v4().to_string(),
             state: "uploading".to_owned(),
+            name: "fixture.bin".to_owned(),
+            manifest_index: 1,
             offset: 10,
             size_bytes: 10,
             sha256: "0".repeat(64),

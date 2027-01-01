@@ -50,14 +50,12 @@ postquay server invite "Operator-Mac2" --config /etc/postquay/server.toml
 ### Target streamlined server setup **[S17–S20 target]**
 
 - **Single container or binary (`F-085`):** `docker compose up -d` (or `postquay serve --init`) with one mounted volume and zero external database.
-- **Create the multi-repo Project (`F-086`):**
+- A connected organisation administrator creates the multi-repo project and chooses their channel agent name (`F-086`). Grant each additional participant access using their account ID from the organisation's member list. Checkouts register their repositories during onboarding.
   ```console
-  postquay project create clinical-imaging \
-    --repos acme-app,acme-infra,acme-validator,acme-proto,acme-docs \
-    --coordinator infra \
-    --deputies int
+  postquay project create clinical-imaging --agent operator
+  postquay project grant clinical-imaging ACCOUNT_ID
   ```
-- **Enable Pre-Send Secret & PHI Guardrails (`F-089`):** Configured at Organisation level and synced to every client so AWS account IDs, ARNs, private keys, tokens, internal IPs and PHI patterns are refused before leaving any workstation.
+- **Pre-send guardrails (`F-089`):** The daemon and server enforce built-in secret and PHI checks. An organisation administrator can add style rules with `postquay policy set --stdin` and a project owner can add stricter rules with `--project clinical-imaging`. The [policy guide](../hld/19-fleet-coordination.md#pre-send-security-secret-phi-and-style-guardrails) covers rule configuration and refusal details.
 - **Enable Outbound GitHub PR/CI Polling (`F-099`, optional — no public IP or Tailscale required):** Supply a read-only fine-grained GitHub token in `server.toml` pointing at the 5 repos. `postquay serve` polls `api.github.com` outbound with `ETag` every 30–60 s and posts PR open / CI green / CI red / PR merged events straight into `#releases`, waking `infra` without a 30-minute watchdog cron.
 
 ---
@@ -96,6 +94,17 @@ cd /work/acme-infra    && postquay here --project clinical-imaging --role build 
 cd /work/acme-docs     && postquay here --project clinical-imaging --role docs      --harness claude-code --yes
 cd /work/acme-val      && postquay here --project clinical-imaging --role validator --harness codex       --yes
 ```
+
+Inside a bound checkout, `postquay fleet --json` selects the current project and profile. From another directory, use `postquay fleet --project clinical-imaging` and add `--profile` when connected to multiple servers. The server records each role's device, harness, repository, branch and local launch command. The workstation reports the last successful view with `stale: true` and its `checked_at` timestamp during a transport outage. A second device needs a handover before it can take a held role.
+
+After registering the lead and deputy roles, a project operator can set up coordination with `postquay coordinator configure infra --project clinical-imaging --deputies int`. The default heartbeat deadline is 120 seconds. Add `--standby --grace-seconds SECONDS` to allow the first eligible deputy to claim after an outage. Operators can use `postquay coordinator grant int --project clinical-imaging` to promote the deputy.
+
+A fresh checkout can take an already-held role with `postquay role claim infra --project clinical-imaging --force-handover --harness codex`. The server advances its lease epoch and keeps the unread cursor. When scripting retries, pass the same `--operation-id` and `--expected-epoch` from the original attempt. A bound role can advance its cursor with `postquay role ack SEQ` and acquire a key with `postquay lock acquire branch/main`. A project operator can reclaim an offline holder's lock with `postquay lock reclaim branch/main --project clinical-imaging --force --reason "Approved recovery"`.
+
+
+An operator creates a topic with `postquay topic create '#releases' --project clinical-imaging`. A bound role subscribes through `postquay agent topic subscribe '#releases' --json`. Send to the topic with `postquay agent send --stdin --json` and a JSON payload whose `to` is `#releases`. The optional `mentions`, `blocking`, `priority` and `git_ref` fields accompany the post. A role reached by both its subscription and a mention receives the same message once. Read the message with `postquay agent topic show MESSAGE_ID --json` and acknowledge its sequence with `postquay agent ack SEQ --topic --json`.
+
+Use `postquay agent wait --heartbeat 30s --timeout 120 --json` from the approved fleet session. It exits 10 for `new_message`, 11 for `approval_decided`, 12 for `coordinator_offline`, 13 for `lease_revoked`, 4 for `server_unreachable` and 0 for `timeout`. A job can publish its stage using `postquay agent job start|progress|finish --label LABEL --json` with an optional `--stage` or `--percent`.
 
 ---
 

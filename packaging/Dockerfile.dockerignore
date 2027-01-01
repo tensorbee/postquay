@@ -1,0 +1,13 @@
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!src/**
+!skills
+!skills/**
+!web
+!web/dist
+!web/dist/**
+!deploy
+!deploy/server.container.toml

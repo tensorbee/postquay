@@ -15,14 +15,17 @@ pub mod auth;
 pub mod check;
 pub mod claims;
 pub mod config;
+mod content_policy;
 pub mod context;
 pub mod coordination;
 pub mod db;
 pub mod duties;
 pub mod error;
 pub mod events;
+mod fleet;
 pub mod fs;
 pub mod http;
+pub(crate) mod init;
 pub mod invitations;
 pub mod lifecycle;
 pub mod limiter;
@@ -415,7 +418,18 @@ impl ServeError {
 /// Entry point for `postquay serve --config PATH`. Prints exactly one JSON
 /// readiness line on success, or the structured error envelope on failure.
 pub fn serve(config_path: Option<&str>) -> ExitCode {
-    match serve_result(config_path) {
+    let config = config::load_or_default(config_path.map(Path::new))
+        .map_err(|error| ServeError::usage(error.code(), error.description()));
+    finish_serve(config.and_then(|config| serve_result(config, None)))
+}
+
+pub(crate) fn serve_init(options: init::InitOptions) -> ExitCode {
+    let config = init::prepare(&options);
+    finish_serve(config.and_then(|config| serve_result(config, options.operator)))
+}
+
+fn finish_serve(result: Result<(), ServeError>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let envelope = Envelope::failure(
@@ -434,9 +448,10 @@ pub fn check_config(config_path: &str) -> ExitCode {
     check::run(config_path)
 }
 
-fn serve_result(config_path: Option<&str>) -> Result<(), ServeError> {
-    let config = config::load_or_default(config_path.map(Path::new))
-        .map_err(|error| ServeError::usage(error.code(), error.description()))?;
+fn serve_result(
+    config: config::ValidatedConfig,
+    operator: Option<init::InitialOperator>,
+) -> Result<(), ServeError> {
     init_logging(config.log_level);
 
     fs::prepare_data_dir(&config.data_dir)
@@ -458,7 +473,7 @@ fn serve_result(config_path: Option<&str>) -> Result<(), ServeError> {
                 "The server runtime could not be started.",
             )
         })?;
-    runtime.block_on(serve_async(config, database))
+    runtime.block_on(serve_async(config, database, operator))
 }
 
 /// Apply a restored server's pending deletion records before it serves any
@@ -531,6 +546,7 @@ const WRITER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
 async fn serve_async(
     config: config::ValidatedConfig,
     database: std::path::PathBuf,
+    operator: Option<init::InitialOperator>,
 ) -> Result<(), ServeError> {
     let mut signals = shutdown::Signals::listen();
     // Bind first so an ephemeral port is known before migrations run.
@@ -608,6 +624,25 @@ async fn serve_async(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => uuid::Uuid::nil(),
         _ => return Err(invalid_epoch()),
     };
+    let configured = if let Some(operator) = operator.filter(|_| needs_setup) {
+        let address = config
+            .public_origin
+            .clone()
+            .unwrap_or_else(|| web::local_address(listen));
+        let outcome = people::setup(
+            &mut connection,
+            &people::SetupInput {
+                organisation: operator.organisation,
+                person: operator.name,
+                public_origin: config.public_origin.clone(),
+            },
+            clock.now(),
+        )
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+        Some((address, outcome.code))
+    } else {
+        None
+    };
     let mut state = AppState::new(listen, schema_version, clock.clone());
     state.restore_epoch = restore_epoch;
     state.set_disk_refuse_percent(config.disk_refuse_percent);
@@ -664,6 +699,19 @@ async fn serve_async(
             retention::policy_scheduler(policy_state, policy_database).await;
         });
     }
+    {
+        let coordinator_writer = writer.client();
+        background.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Ok(Err(_)) = coordinator_writer.run(fleet::expire_due).await {
+                    tracing::warn!("fleet coordinator expiry could not be applied");
+                }
+            }
+        });
+    }
     state.set_ready();
     if state.readiness() != Readiness::Ready {
         return Err(ServeError::runtime(
@@ -701,7 +749,9 @@ async fn serve_async(
         })?;
     }
 
-    if needs_setup {
+    if let Some((address, code)) = configured {
+        eprintln!("First operator join link: {address}/join/{}", code.as_str());
+    } else if needs_setup {
         announce_setup(&state, config.public_origin.as_deref());
     }
 

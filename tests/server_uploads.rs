@@ -824,7 +824,7 @@ fn offset_checked_upload_publish_and_download() {
         .expect("elapsed upload")
         .to_owned();
     let (status, _) =
-        patch_chunk(server.address, &admin_token, &elapsed_id, 0, b"ab").expect("elapsed chunk");
+        patch_chunk(server.address, &admin_token, &elapsed_id, 0, b"\0a").expect("elapsed chunk");
     assert_eq!(status, 200);
     {
         let connection = rusqlite::Connection::open(server.database()).expect("database");
@@ -1669,4 +1669,87 @@ fn oversized_or_eof_chunk_does_not_corrupt_stage_before_complete() {
 
 fn admin_token_of(value: &Value) -> String {
     access(value)
+}
+
+#[test]
+fn pre_send_policy_checks_attachment_names_and_text_before_writing_the_stage() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", "fixture-host"));
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().unwrap();
+    let session = create_session(
+        &server,
+        &token,
+        channel_id,
+        channel["agent_id"].as_str().unwrap(),
+    );
+    let session_id = session["session_id"].as_str().unwrap();
+    let fixture = format!("AKIA{}", "S".repeat(16));
+    let unsafe_bytes = format!("prefix\n{fixture}");
+    let digest = format!("{:x}", Sha256::digest(unsafe_bytes.as_bytes()));
+    let mut reservation = reservation_body(
+        &uuid::Uuid::new_v4().to_string(),
+        &uuid::Uuid::new_v4().to_string(),
+        session_id,
+        1,
+        &format!("{fixture}.txt"),
+        unsafe_bytes.len() as u64,
+        &digest,
+    );
+    let (status, response) = reserve(&server, &token, channel_id, &reservation);
+    assert_eq!(status, 422, "{response}");
+    assert_eq!(
+        response["error"]["details"]["location"]["field"],
+        "attachment_name"
+    );
+    assert!(!response.to_string().contains(&fixture));
+    let count: i64 = server
+        .open_db()
+        .query_row("SELECT count(*) FROM uploads", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Sniff the payload even when the proposed filename suggests binary data.
+    reservation["name"] = json!("sample.bin");
+    let (status, response) = reserve(&server, &token, channel_id, &reservation);
+    assert_eq!(status, 201, "{response}");
+    let upload_id = response["upload_id"].as_str().unwrap();
+    for (bytes, rule) in [
+        (&unsafe_bytes.as_bytes()[..8], "text-attachment-incomplete"),
+        (unsafe_bytes.as_bytes(), "aws-access-key"),
+    ] {
+        let (status, response) = patch_chunk(server.address, &token, upload_id, 0, bytes).unwrap();
+        assert_eq!(status, 422, "{response}");
+        assert_eq!(response["error"]["code"], "content_policy_rejected");
+        assert_eq!(response["error"]["details"]["rule_id"], rule);
+        assert_eq!(
+            response["error"]["details"]["location"]["attachment_index"],
+            1
+        );
+        assert!(!response.to_string().contains(&fixture));
+    }
+    let offset: i64 = server
+        .open_db()
+        .query_row(
+            "SELECT durable_offset FROM uploads WHERE upload_id = ?1",
+            [upload_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(offset, 0);
+    let path = server.database().parent().unwrap().to_owned();
+    fn assert_absent(path: &std::path::Path, fixture: &[u8], upload_id: &str) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                assert_absent(&entry.path(), fixture, upload_id);
+            } else if let Ok(bytes) = std::fs::read(entry.path()) {
+                assert!(!entry.file_name().to_string_lossy().contains(upload_id));
+                assert!(!bytes.windows(fixture.len()).any(|window| window == fixture));
+            }
+        }
+    }
+    assert_absent(&path, fixture.as_bytes(), upload_id);
+    let (_, log) = server.stop_gracefully();
+    assert!(!log.contains(&fixture));
 }
